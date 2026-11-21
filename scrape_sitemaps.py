@@ -1,0 +1,299 @@
+#!/usr/bin/env python3
+"""
+Batch runner for Web Scraper (webscraper.io) sitemap files.
+
+Put sitemap files (.txt or .json, as exported from Web Scraper) into the
+"sitemaps" folder next to this script, then run:
+
+    python3 scrape_sitemaps.py
+
+Sitemaps are processed 5 at a time (--parallel); as soon as one finishes the
+next one in the folder starts. For each sitemap it fetches every startUrl, applies the
+selectors, and writes output/<sitemap _id>.csv with the same columns Web
+Scraper exports. A finished sitemap is moved to "done". If a run is
+interrupted or some URLs fail, just run it again: it continues where it
+stopped and only fetches what is missing.
+
+Supports flat sitemaps (all selectors directly under _root) with selector
+types SelectorText, SelectorHTML, SelectorElementAttribute, SelectorLink and
+SelectorImage. Sitemaps that need clicking, scrolling, pagination or nested
+selectors are skipped with a message instead of being scraped wrongly.
+
+Requires: beautifulsoup4  (pip3 install beautifulsoup4 lxml)
+"""
+import argparse
+import csv
+import json
+import re
+import shutil
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+
+try:
+    from bs4 import BeautifulSoup
+except ImportError:
+    sys.exit("Missing dependency. Run:  pip3 install beautifulsoup4 lxml")
+
+import ssl
+
+try:  # bundled certificates, so HTTPS also works inside the packaged app
+    import certifi
+    SSL_CTX = ssl.create_default_context(cafile=certifi.where())
+except ImportError:
+    SSL_CTX = ssl.create_default_context()
+
+try:
+    import lxml  # noqa: F401
+    PARSER = "lxml"
+except ImportError:
+    PARSER = "html.parser"
+
+HERE = Path(__file__).resolve().parent
+USER_AGENT = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/130.0 Safari/537.36"
+)
+SUPPORTED = {
+    "SelectorText", "SelectorHTML", "SelectorElementAttribute",
+    "SelectorLink", "SelectorImage",
+}
+GONE = {404, 410}  # page does not exist: record an empty row, don't retry
+ORDER, START = "web-scraper-order", "web-scraper-start-url"
+GATE = threading.Semaphore(12)  # replaced in main() from --workers
+
+
+# ---------------------------------------------------------------- sitemap --
+
+def load_sitemap(path):
+    data = json.loads(path.read_text(encoding="utf-8-sig"))
+    urls = data.get("startUrl") or []
+    if isinstance(urls, str):
+        urls = [urls]
+    selectors = data.get("selectors") or []
+    if not urls or not selectors:
+        raise ValueError("no startUrl or no selectors")
+    for s in selectors:
+        if s.get("type") not in SUPPORTED:
+            raise ValueError(f"selector {s.get('id')}: type {s.get('type')} is not supported")
+        if s.get("parentSelectors", ["_root"]) != ["_root"]:
+            raise ValueError(f"selector {s.get('id')}: nested selectors are not supported")
+    # keep order, drop duplicate URLs
+    urls = list(dict.fromkeys(u.strip() for u in urls if u and u.strip()))
+    return data.get("_id") or path.stem, urls, selectors
+
+
+def columns_for(selectors):
+    cols = []
+    for s in selectors:
+        cols.append(s["id"])
+        if s["type"] == "SelectorLink":
+            cols.append(s["id"] + "-href")
+        elif s["type"] == "SelectorImage":
+            cols[-1] = s["id"] + "-src"
+    return cols
+
+
+# ------------------------------------------------------------- extraction --
+
+def is_multiple(sel):
+    return bool(sel.get("multiple")) or sel.get("multipleType") not in (None, "singleColumn")
+
+
+def value_of(el, sel):
+    t = sel["type"]
+    if t == "SelectorHTML":
+        v = el.decode_contents()
+    elif t == "SelectorElementAttribute":
+        v = el.get(sel.get("extractAttribute", ""), "")
+    elif t == "SelectorImage":
+        v = el.get("src", "")
+    else:
+        v = el.get_text()
+    if isinstance(v, list):
+        v = " ".join(v)
+    v = (v or "").strip()
+    rx = sel.get("regex")
+    if rx:
+        m = re.search(rx, v)
+        v = m.group(0) if m else ""
+    return v
+
+
+def extract(html, selectors):
+    soup = BeautifulSoup(html, PARSER)
+    row = {}
+    for sel in selectors:
+        found = soup.select(sel["selector"])
+        if not is_multiple(sel):
+            found = found[:1]
+        key = sel["id"] + ("-src" if sel["type"] == "SelectorImage" else "")
+        row[key] = "\n".join(value_of(e, sel) for e in found)
+        if sel["type"] == "SelectorLink":
+            row[sel["id"] + "-href"] = "\n".join(e.get("href", "") for e in found)
+    return row
+
+
+# ---------------------------------------------------------------- network --
+
+def fetch(url, retries, timeout):
+    """Return (html, None) on success, (None, reason) when the page is gone
+    for good; raise RuntimeError after the retries are used up."""
+    last = ""
+    for attempt in range(retries + 1):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+            with urllib.request.urlopen(req, timeout=timeout, context=SSL_CTX) as r:
+                raw = r.read()
+                enc = r.headers.get_content_charset() or "utf-8"
+                return raw.decode(enc, errors="replace"), None
+        except urllib.error.HTTPError as e:
+            if e.code in GONE:
+                return None, f"HTTP {e.code}"
+            last = f"HTTP {e.code}"
+        except Exception as e:  # timeouts, connection resets, DNS...
+            last = f"{type(e).__name__}: {e}"
+        if attempt < retries:
+            time.sleep(min(60, 3 * 2 ** attempt))
+    raise RuntimeError(last)
+
+
+# ------------------------------------------------------------------- run ---
+
+def read_done(csv_path):
+    if not csv_path.exists():
+        return {}
+    with csv_path.open(newline="", encoding="utf-8-sig") as f:
+        return {r[START]: r for r in csv.DictReader(f) if r.get(START)}
+
+
+def run_sitemap(path, args):
+    sid, urls, selectors = load_sitemap(path)
+
+    def log(msg, **_):
+        print(f"[{sid}] {msg}", flush=True)
+
+    if args.limit:
+        urls = urls[: args.limit]
+    fields = [ORDER, START] + columns_for(selectors)
+    out = args.output / f"{sid}.csv"
+    failed_file = args.output / f"{sid}_failed.txt"
+    done = read_done(out)
+    if done and list(next(iter(done.values())).keys()) != fields:
+        log("existing CSV has different columns; starting it over")
+        done = {}
+    todo = [u for u in urls if u not in done]
+    log(f"{len(urls)} URLs, {len(done)} already done, {len(todo)} to fetch")
+
+    stamp = int(time.time())
+    index = {u: i + 1 for i, u in enumerate(urls)}
+    lock = threading.Lock()
+    failed, gone = [], []
+
+    def work(url):
+        with GATE:  # shared by all sitemaps running in parallel
+            html, reason = fetch(url, args.retries, args.timeout)
+            time.sleep(args.delay)
+        row = dict.fromkeys(fields, "")
+        if html is not None:
+            row.update(extract(html, selectors))
+        row[ORDER], row[START] = f"{stamp}-{index[url]}", url
+        return row, reason
+
+    mode = "a" if done else "w"
+    with out.open(mode, newline="", encoding="utf-8-sig" if mode == "w" else "utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=fields)
+        if mode == "w":
+            w.writeheader()
+        with ThreadPoolExecutor(args.workers) as pool:
+            futures = {pool.submit(work, u): u for u in todo}
+            for n, fut in enumerate(as_completed(futures), 1):
+                url = futures[fut]
+                try:
+                    row, reason = fut.result()
+                    with lock:
+                        w.writerow(row)
+                        f.flush()
+                        done[url] = row
+                    if reason:
+                        gone.append((url, reason))
+                except Exception as e:
+                    failed.append((url, str(e)))
+                if n % 25 == 0 or n == len(todo):
+                    log(f"{n}/{len(todo)} fetched, {len(failed)} failed", flush=True)
+
+    # rewrite in the sitemap's URL order
+    with out.open("w", newline="", encoding="utf-8-sig") as f:
+        w = csv.DictWriter(f, fieldnames=fields)
+        w.writeheader()
+        w.writerows(done[u] for u in urls if u in done)
+
+    if failed:
+        failed_file.write_text("".join(f"{u}\t{why}\n" for u, why in failed), encoding="utf-8")
+    elif failed_file.exists():
+        failed_file.unlink()
+
+    empty = sum(1 for u in urls if u in done and not any(done[u][c] for c in fields[2:]))
+    log(f"saved {len(done)} rows -> {out}")
+    if gone:
+        log(f"{len(gone)} pages no longer exist (blank rows): " + ", ".join(u for u, _ in gone[:5])
+              + (" ..." if len(gone) > 5 else ""))
+    if empty:
+        log(f"{empty} rows have no data in any column")
+    if failed:
+        log(f"{len(failed)} URLs FAILED, listed in {failed_file}. Run again to retry them.")
+    return not failed
+
+
+def main():
+    p = argparse.ArgumentParser(description="Run Web Scraper sitemap files in a batch.")
+    p.add_argument("--input", type=Path, default=HERE / "sitemaps", help="folder with sitemap files")
+    p.add_argument("--output", type=Path, default=HERE / "output", help="folder for CSV files")
+    p.add_argument("--done", type=Path, default=HERE / "done", help="finished sitemaps are moved here")
+    p.add_argument("--parallel", type=int, default=5, help="sitemaps processed at the same time")
+    p.add_argument("--workers", type=int, default=12,
+                   help="pages fetched at the same time, in total across all sitemaps")
+    p.add_argument("--delay", type=float, default=0.3, help="pause after each page, per worker (seconds)")
+    p.add_argument("--retries", type=int, default=4)
+    p.add_argument("--timeout", type=int, default=30)
+    p.add_argument("--limit", type=int, default=0, help="only the first N URLs (for testing; sitemap is not moved)")
+    args = p.parse_args()
+
+    for d in (args.input, args.output, args.done):
+        d.mkdir(parents=True, exist_ok=True)
+    files = sorted(f for f in args.input.iterdir() if f.suffix.lower() in (".txt", ".json"))
+    if not files:
+        print(f"No sitemap files in {args.input}")
+        return
+
+    global GATE
+    GATE = threading.Semaphore(max(1, args.workers))
+    print(f"{len(files)} sitemap files, {args.parallel} at a time", flush=True)
+
+    def one(path):
+        print(f"[{path.name}] started", flush=True)
+        try:
+            ok = run_sitemap(path, args)
+        except Exception as e:
+            print(f"[{path.name}] SKIPPED: {e}", flush=True)
+            return path.name, "skipped"
+        if ok and not args.limit:
+            shutil.move(str(path), str(args.done / path.name))
+        return path.name, "done" if ok else "incomplete"
+
+    with ThreadPoolExecutor(max(1, args.parallel)) as pool:
+        results = list(pool.map(one, files))
+
+    print("\nSummary")
+    for name, state in results:
+        print(f"  {state:<10} {name}")
+    if any(s != "done" for _, s in results):
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

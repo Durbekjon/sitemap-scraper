@@ -1,0 +1,12 @@
+.venv/
+.venv-win/
+build/
+dist/
+*.spec
+__pycache__/
+.DS_Store
+# scraped data and customer sitemaps stay on this computer
+output/
+sitemaps/
+done/
+test/

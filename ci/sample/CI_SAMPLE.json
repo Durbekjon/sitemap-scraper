@@ -1,0 +1,50 @@
+{
+  "_id": "CI_SAMPLE",
+  "startUrl": [
+    "https://itm.ebaydesc.com/itmdesc/860050702608",
+    "https://itm.ebaydesc.com/itmdesc/860050702610",
+    "https://itm.ebaydesc.com/itmdesc/860050702611"
+  ],
+  "selectors": [
+    {
+      "id": "TITLE",
+      "multipleType": "singleColumn",
+      "parentSelectors": [
+        "_root"
+      ],
+      "selector": "span.pimTitle",
+      "type": "SelectorText",
+      "version": 2
+    },
+    {
+      "id": "SPECS",
+      "multiple": false,
+      "parentSelectors": [
+        "_root"
+      ],
+      "regex": "",
+      "selector": "table#tbDescription",
+      "type": "SelectorHTML"
+    },
+    {
+      "id": "X-REFS",
+      "multiple": false,
+      "parentSelectors": [
+        "_root"
+      ],
+      "regex": "",
+      "selector": "table:nth-of-type(2)",
+      "type": "SelectorHTML"
+    },
+    {
+      "id": "OEM-REFS",
+      "multiple": false,
+      "parentSelectors": [
+        "_root"
+      ],
+      "regex": "",
+      "selector": "table:nth-of-type(3)",
+      "type": "SelectorHTML"
+    }
+  ]
+}

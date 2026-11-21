@@ -1,0 +1,51 @@
+name: Build Windows installer
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+jobs:
+  build:
+    runs-on: windows-latest
+    env:
+      APP: Sitemap Scraper By Durbek & Bek
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install libraries
+        run: python -m pip install -r requirements.txt
+      - name: Build the app
+        run: python -m PyInstaller --noconfirm --windowed --name "$env:APP" app.py
+      - name: Check the built app starts
+        run: |
+          $env:DBS_DATA_DIR = "$env:RUNNER_TEMP\data"
+          $p = Start-Process -FilePath "dist\$env:APP\$env:APP.exe" -ArgumentList "--selfcheck" -Wait -PassThru
+          if (Test-Path "$env:RUNNER_TEMP\data\selfcheck.log") { Get-Content "$env:RUNNER_TEMP\data\selfcheck.log" }
+          if ($p.ExitCode -ne 0) { throw "The app did not start (exit code $($p.ExitCode))" }
+      - name: Scrape 3 real pages with the built app
+        continue-on-error: true
+        run: |
+          $env:DBS_DATA_DIR = "$env:RUNNER_TEMP\data"
+          $p = Start-Process -FilePath "dist\$env:APP\$env:APP.exe" -ArgumentList "--selftest", "ci\sample" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Scrape test failed (exit code $($p.ExitCode))" }
+      - name: Build the installer
+        run: |
+          choco install innosetup -y --no-progress
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" installer.iss
+          if ($LASTEXITCODE -ne 0) { throw "Installer build failed" }
+      - name: Install it silently and check the app is there
+        run: |
+          $p = Start-Process -FilePath "dist\SitemapScraper-Setup.exe" -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/CURRENTUSER" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Installer failed (exit code $($p.ExitCode))" }
+          $installed = "$env:LOCALAPPDATA\Programs\$env:APP\$env:APP.exe"
+          if (-not (Test-Path $installed)) { throw "Installed app not found at $installed" }
+          $env:DBS_DATA_DIR = "$env:RUNNER_TEMP\data2"
+          $p = Start-Process -FilePath $installed -ArgumentList "--selfcheck" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Installed app did not start (exit code $($p.ExitCode))" }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-installer
+          path: dist/SitemapScraper-Setup.exe
