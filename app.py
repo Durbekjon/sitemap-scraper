@@ -712,7 +712,12 @@ def main():
     app.styleHints().colorSchemeChanged.connect(lambda *_: apply_theme(app))
     win = MainWindow()
     win.show()
-    sys.exit(app.exec())
+    code = app.exec()
+    win.timer.stop()
+    # Leave without Python's teardown: on Windows it crashed while Qt objects
+    # were being destroyed. Results are already on disk (rows are flushed as
+    # they arrive), and unfinished scrapes are shown as Paused next time.
+    os._exit(code)
 
 
 if __name__ == "__main__":
