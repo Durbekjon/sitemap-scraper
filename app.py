@@ -3,9 +3,10 @@ import json
 import os
 import sys
 import time
+from pathlib import Path
 
 from PySide6.QtCore import QPointF, Qt, QTimer, QUrl
-from PySide6.QtGui import QColor, QDesktopServices, QPainter, QPalette, QPen, QPixmap
+from PySide6.QtGui import QColor, QDesktopServices, QIcon, QPainter, QPalette, QPen, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QDialog, QFileDialog, QFrame, QHBoxLayout,
     QHeaderView, QLabel, QMainWindow, QMessageBox, QProgressBar, QPushButton,
@@ -19,6 +20,15 @@ STATUS = {
     "ready": "Ready", "queued": "Queued", "running": "Running", "paused": "Paused",
     "done": "Done", "incomplete": "Incomplete", "error": "Error",
 }
+
+
+
+def resource(rel):
+    """Path of a bundled file, both when run from source and when packaged."""
+    return Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent)) / rel
+
+
+LOGO = "assets/icon.png"
 
 # ------------------------------------------------------------------ theme --
 
@@ -394,7 +404,17 @@ class MainWindow(QMainWindow):
         self.new_btn = button("＋  New scrape", "primary")
         self.new_btn.setMinimumHeight(36)
         self.new_btn.clicked.connect(self.new_scrape)
+        logo = QLabel()
+        pm = QPixmap(str(resource(LOGO)))
+        if not pm.isNull():
+            pm = pm.scaled(88, 88, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+            pm.setDevicePixelRatio(2)
+            logo.setPixmap(pm)
+            logo.setFixedSize(44, 44)
         top = QHBoxLayout()
+        top.setSpacing(12)
+        if not pm.isNull():
+            top.addWidget(logo)
         top.addLayout(names)
         top.addStretch()
         top.addWidget(self.new_btn, 0, Qt.AlignVCenter)
@@ -633,25 +653,50 @@ def selftest(folder):
 
 def selfcheck():
     """Used by the build: start the packaged app once without anybody watching
-    and confirm that the window, the HTML parser and Excel export all load."""
+    and confirm that the window, the HTML parser and Excel export all load.
+    Every stage is written to selfcheck.log so a crash shows where it happened."""
+    import faulthandler
+    log = open(engine.data_dir() / "selfcheck.log", "w", encoding="utf-8", buffering=1)
+    faulthandler.enable(log)
+
+    def step(msg):
+        log.write(msg + "\n")
+        log.flush()
+
+    code = 1
     try:
+        from PySide6.QtCore import qInstallMessageHandler
+        qInstallMessageHandler(lambda _type, _ctx, msg: step(f"qt: {msg}"))
+        step(f"start on {sys.platform}")
         app = QApplication([])
+        step("application created")
         app.setStyle("Fusion")
         apply_theme(app)
+        step(f"theme applied ({T['name']})")
+        app.setWindowIcon(QIcon(str(resource(LOGO))))
         win = MainWindow()
+        step("window created")
         win.show()
         app.processEvents()
+        step("window shown")
         from scrape_sitemaps import SSL_CTX, extract  # noqa: F401
         row = extract("<p><span class='pimTitle'> ok </span></p>",
                       [{"id": "T", "type": "SelectorText", "selector": "span.pimTitle"}])
         assert row["T"] == "ok", row
+        step("html parser ok")
         import openpyxl  # noqa: F401
+        step("excel library ok")
+        assert resource(LOGO).exists(), "logo file is missing from the package"
+        win.timer.stop()
         win.close()
-        return 0
+        app.processEvents()
+        step("ALL OK")
+        code = 0
     except Exception:
         import traceback
-        (engine.data_dir() / "selfcheck.log").write_text(traceback.format_exc(), encoding="utf-8")
-        return 1
+        step(traceback.format_exc())
+    log.close()
+    os._exit(code)  # skip interpreter teardown; only the checks above matter here
 
 
 def main():
@@ -663,6 +708,7 @@ def main():
     app.setApplicationName(APP_NAME)
     app.setStyle("Fusion")
     apply_theme(app)
+    app.setWindowIcon(QIcon(str(resource(LOGO))))
     app.styleHints().colorSchemeChanged.connect(lambda *_: apply_theme(app))
     win = MainWindow()
     win.show()

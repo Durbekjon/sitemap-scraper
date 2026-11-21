@@ -6,7 +6,7 @@ cd /d "%~dp0"
 if not exist .venv-win py -3 -m venv .venv-win || goto :fail
 .venv-win\Scripts\python -m pip install -q -r requirements.txt || goto :fail
 if exist build rmdir /s /q build
-.venv-win\Scripts\python -m PyInstaller --noconfirm --windowed --name "Sitemap Scraper By Durbek & Bek" app.py || goto :fail
+.venv-win\Scripts\python -m PyInstaller --noconfirm --windowed --name "Sitemap Scraper By Durbek & Bek" --icon assets\icon.ico --add-data "assets/icon.png:assets" app.py || goto :fail
 set "ISCC=%ProgramFiles(x86)%\Inno Setup 6\ISCC.exe"
 if not exist "%ISCC%" echo Inno Setup 6 not found, so only the app folder in dist was built. & pause & exit /b 0
 "%ISCC%" installer.iss || goto :fail

@@ -18,12 +18,13 @@ jobs:
       - name: Install libraries
         run: python -m pip install -r requirements.txt
       - name: Build the app
-        run: python -m PyInstaller --noconfirm --windowed --name "$env:APP" app.py
+        run: python -m PyInstaller --noconfirm --windowed --name "$env:APP" --icon assets\icon.ico --add-data "assets/icon.png:assets" app.py
       - name: Check the built app starts
         run: |
           $env:DBS_DATA_DIR = "$env:RUNNER_TEMP\data"
           $p = Start-Process -FilePath "dist\$env:APP\$env:APP.exe" -ArgumentList "--selfcheck" -Wait -PassThru
           if (Test-Path "$env:RUNNER_TEMP\data\selfcheck.log") { Get-Content "$env:RUNNER_TEMP\data\selfcheck.log" }
+          Write-Host "exit code: $($p.ExitCode)"
           if ($p.ExitCode -ne 0) { throw "The app did not start (exit code $($p.ExitCode))" }
       - name: Scrape 3 real pages with the built app
         continue-on-error: true
@@ -44,6 +45,7 @@ jobs:
           if (-not (Test-Path $installed)) { throw "Installed app not found at $installed" }
           $env:DBS_DATA_DIR = "$env:RUNNER_TEMP\data2"
           $p = Start-Process -FilePath $installed -ArgumentList "--selfcheck" -Wait -PassThru
+          if (Test-Path "$env:RUNNER_TEMP\data2\selfcheck.log") { Get-Content "$env:RUNNER_TEMP\data2\selfcheck.log" }
           if ($p.ExitCode -ne 0) { throw "Installed app did not start (exit code $($p.ExitCode))" }
       - uses: actions/upload-artifact@v4
         with:

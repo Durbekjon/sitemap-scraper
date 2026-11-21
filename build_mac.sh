@@ -7,6 +7,7 @@ NAME="Sitemap Scraper By Durbek & Bek"
 .venv/bin/python -m pip install -q -r requirements.txt
 rm -rf build dist "$NAME.spec"
 .venv/bin/python -m PyInstaller --noconfirm --windowed --name "$NAME" \
+  --icon assets/icon.icns --add-data "assets/icon.png:assets" \
   --osx-bundle-identifier com.durbekandbek.scraper app.py
 rm -rf dist/dmg && mkdir dist/dmg
 cp -R "dist/$NAME.app" dist/dmg/
