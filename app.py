@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
 )
 
 import engine
+from scrape_sitemaps import cooldown_left
 from engine import APP_NAME
 
 STATUS = {
@@ -394,6 +395,7 @@ class MainWindow(QMainWindow):
         self.runner = engine.Runner(self.store)
         self.scrapes = self.store.load_all()
         self.shown_id = None
+        self.samples = {}
 
         # header
         self.overview = label(kind="muted")
@@ -503,11 +505,37 @@ class MainWindow(QMainWindow):
         row = self.table.currentRow()
         return self.scrapes[row] if 0 <= row < len(self.scrapes) else None
 
+    def speed_text(self, s, done, total):
+        """Pages per second over the last ~20 s and the time left, while running."""
+        if not self.runner.is_running(s):
+            self.samples.pop(s["id"], None)
+            return ""
+        now = time.time()
+        q = self.samples.setdefault(s["id"], [])
+        q.append((now, done))
+        while len(q) > 2 and now - q[0][0] > 20:
+            q.pop(0)
+        span, got = now - q[0][0], done - q[0][1]
+        if span < 3 or got <= 0:
+            return ""
+        rate = got / span
+        left = (total - done) / rate
+        if left >= 3600:
+            eta = f"{int(left // 3600)} h {int(left % 3600 // 60)} min"
+        elif left >= 60:
+            eta = f"{int(left // 60)} min"
+        else:
+            eta = "less than a minute"
+        return f"  ·  {rate:.0f} pages/s  ·  about {eta} left"
+
     def refresh(self):
         self.pages.setCurrentIndex(1 if self.scrapes else 0)
         active = sum(self.runner.is_running(s) for s in self.scrapes)
+        wait = cooldown_left()
         self.overview.setText(
-            f"{len(self.scrapes)} scrape{'' if len(self.scrapes) == 1 else 's'}" + (f"  ·  {active} running" if active else "")
+            f"{len(self.scrapes)} scrape{'' if len(self.scrapes) == 1 else 's'}"
+            + (f"  ·  {active} running" if active else "")
+            + (f"  ·  the site asked to slow down, continuing in {int(wait) + 1} s" if active and wait else "")
             if self.scrapes else "Sitemap scraper")
         if self.table.rowCount() != len(self.scrapes):
             self.table.setRowCount(len(self.scrapes))
@@ -539,7 +567,7 @@ class MainWindow(QMainWindow):
             self.detail_title.setText(s["name"])
             self.detail_sub.setText(
                 f"{done:,} of {total:,} URLs  ·  {pct}"
-                + (f"  ·  {failed:,} failed" if failed else ""))
+                + (f"  ·  {failed:,} failed" if failed else "") + self.speed_text(s, done, total))
             self.detail_title.setToolTip(f"Sitemaps came from: {s['source']}")
             for r, sm in enumerate(s["sitemaps"]):
                 set_cell(self.detail, r, 0, sm["id"])
@@ -679,7 +707,7 @@ def selfcheck():
         win.show()
         app.processEvents()
         step("window shown")
-        from scrape_sitemaps import SSL_CTX, extract  # noqa: F401
+        from scrape_sitemaps import extract
         row = extract("<p><span class='pimTitle'> ok </span></p>",
                       [{"id": "T", "type": "SelectorText", "selector": "span.pimTitle"}])
         assert row["T"] == "ok", row

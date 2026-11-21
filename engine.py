@@ -24,8 +24,8 @@ APP_NAME = "Sitemap Scraper By Durbek & Bek"  # fixed; there is no setting that 
 DATA_NAME = "DURBEK_AND_BEK_SCRAPER"
 
 PARALLEL_SITEMAPS = 5   # sitemaps scraped at the same time
-TOTAL_WORKERS = 12      # pages fetched at the same time, across all sitemaps of a scrape
-DELAY = 0.3
+TOTAL_WORKERS = 48      # pages fetched at the same time, across all sitemaps of a scrape
+DELAY = 0.0
 RETRIES = 3
 TIMEOUT = 30
 XLSX_CELL_LIMIT = 32767
@@ -217,8 +217,14 @@ class Runner:
             with gate:
                 if stop.is_set():
                     raise _Stopped()
-                html, _reason = fetch(url, RETRIES, TIMEOUT)
-                time.sleep(DELAY)
+                try:
+                    html, _reason = fetch(url, RETRIES, TIMEOUT, stop.is_set)
+                except Exception:
+                    if stop.is_set():
+                        raise _Stopped()
+                    raise
+                if DELAY:
+                    time.sleep(DELAY)
             row = dict.fromkeys(fields, "")
             if html is not None:
                 row.update(extract(html, selectors))

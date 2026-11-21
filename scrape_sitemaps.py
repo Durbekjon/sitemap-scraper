@@ -19,7 +19,7 @@ types SelectorText, SelectorHTML, SelectorElementAttribute, SelectorLink and
 SelectorImage. Sitemaps that need clicking, scrolling, pagination or nested
 selectors are skipped with a message instead of being scraped wrongly.
 
-Requires: beautifulsoup4  (pip3 install beautifulsoup4 lxml)
+Requires: pip3 install beautifulsoup4 lxml urllib3 certifi
 """
 import argparse
 import csv
@@ -29,8 +29,6 @@ import shutil
 import sys
 import threading
 import time
-import urllib.error
-import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
@@ -39,13 +37,23 @@ try:
 except ImportError:
     sys.exit("Missing dependency. Run:  pip3 install beautifulsoup4 lxml")
 
-import ssl
-
-try:  # bundled certificates, so HTTPS also works inside the packaged app
+try:
     import certifi
-    SSL_CTX = ssl.create_default_context(cafile=certifi.where())
+    import urllib3
 except ImportError:
-    SSL_CTX = ssl.create_default_context()
+    sys.exit("Missing dependency. Run:  pip3 install urllib3 certifi")
+
+CA_FILE = certifi.where()  # bundled certificates, so HTTPS also works inside the packaged app
+
+try:  # optional fast path, see _extract_fast()
+    import lxml.html
+    from cssselect import HTMLTranslator
+    FAST = True
+except ImportError:
+    FAST = False
+
+# scraped cells (HTML tables) can be far longer than csv's default 128 KB limit
+csv.field_size_limit(2 ** 31 - 1)
 
 try:
     import lxml  # noqa: F401
@@ -64,7 +72,7 @@ SUPPORTED = {
 }
 GONE = {404, 410}  # page does not exist: record an empty row, don't retry
 ORDER, START = "web-scraper-order", "web-scraper-start-url"
-GATE = threading.Semaphore(12)  # replaced in main() from --workers
+GATE = threading.Semaphore(48)  # replaced in main() from --workers
 
 
 # ---------------------------------------------------------------- sitemap --
@@ -124,41 +132,124 @@ def value_of(el, sel):
     return v
 
 
-def extract(html, selectors):
+def _fill(row, sel, found):
+    key = sel["id"] + ("-src" if sel["type"] == "SelectorImage" else "")
+    row[key] = "\n".join(value_of(e, sel) for e in found)
+    if sel["type"] == "SelectorLink":
+        row[sel["id"] + "-href"] = "\n".join(e.get("href", "") for e in found)
+
+
+def extract_slow(html, selectors):
+    """Reference implementation: build the whole page with BeautifulSoup."""
     soup = BeautifulSoup(html, PARSER)
     row = {}
     for sel in selectors:
         found = soup.select(sel["selector"])
+        _fill(row, sel, found if is_multiple(sel) else found[:1])
+    return row
+
+
+_XPATH = {}
+
+
+def _extract_fast(html, selectors):
+    """Same result as extract_slow, several times faster on big pages: lxml
+    finds the wanted elements, and only those small pieces go through
+    BeautifulSoup (most of a page is usually content nobody selected)."""
+    doc = lxml.html.document_fromstring(html)
+    row = {}
+    for sel in selectors:
+        css = sel["selector"]
+        if css not in _XPATH:
+            _XPATH[css] = HTMLTranslator().css_to_xpath(css)
+        found = doc.xpath(_XPATH[css])
         if not is_multiple(sel):
             found = found[:1]
-        key = sel["id"] + ("-src" if sel["type"] == "SelectorImage" else "")
-        row[key] = "\n".join(value_of(e, sel) for e in found)
-        if sel["type"] == "SelectorLink":
-            row[sel["id"] + "-href"] = "\n".join(e.get("href", "") for e in found)
+        nodes = []
+        for e in found:
+            piece = lxml.html.tostring(e, encoding="unicode", with_tail=False)
+            node = BeautifulSoup(piece, "lxml").find(e.tag)
+            if node is None:
+                raise ValueError("element lost when re-parsed")
+            nodes.append(node)
+        _fill(row, sel, nodes)
     return row
+
+
+def extract(html, selectors):
+    if FAST:
+        try:
+            return _extract_fast(html, selectors)
+        except Exception:
+            pass  # unusual selector or markup: use the reference implementation
+    return extract_slow(html, selectors)
 
 
 # ---------------------------------------------------------------- network --
 
-def fetch(url, retries, timeout):
+_POOL = None
+_POOL_LOCK = threading.Lock()
+_COOL = {"until": 0.0, "step": 0}   # shared slow-down when the site says "too many requests"
+THROTTLED = {429, 503}
+
+
+def http():
+    """One shared connection pool: connections are kept open and reused,
+    which is several times faster than opening a new one for every page."""
+    global _POOL
+    with _POOL_LOCK:
+        if _POOL is None:
+            _POOL = urllib3.PoolManager(
+                maxsize=128, cert_reqs="CERT_REQUIRED", ca_certs=CA_FILE, retries=False,
+                headers={"User-Agent": USER_AGENT, "Accept-Encoding": "gzip, deflate"})
+        return _POOL
+
+
+def cooldown_left():
+    """Seconds all downloads are still paused for (0 when not paused)."""
+    return max(0.0, _COOL["until"] - time.time())
+
+
+def _slow_down():
+    with _POOL_LOCK:
+        if cooldown_left() == 0:
+            _COOL["step"] = min(_COOL["step"] + 1, 5)
+            _COOL["until"] = time.time() + 15 * 2 ** _COOL["step"]   # 30 s ... 8 min
+
+
+def _pause(seconds, should_stop):
+    end = time.time() + seconds
+    while time.time() < end or cooldown_left():
+        if should_stop and should_stop():
+            raise RuntimeError("stopped")
+        time.sleep(0.25)
+
+
+def fetch(url, retries, timeout, should_stop=None):
     """Return (html, None) on success, (None, reason) when the page is gone
     for good; raise RuntimeError after the retries are used up."""
     last = ""
     for attempt in range(retries + 1):
+        _pause(0, should_stop)
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-            with urllib.request.urlopen(req, timeout=timeout, context=SSL_CTX) as r:
-                raw = r.read()
-                enc = r.headers.get_content_charset() or "utf-8"
-                return raw.decode(enc, errors="replace"), None
-        except urllib.error.HTTPError as e:
-            if e.code in GONE:
-                return None, f"HTTP {e.code}"
-            last = f"HTTP {e.code}"
+            r = http().request("GET", url, timeout=urllib3.Timeout(connect=10, read=timeout))
+            if r.status == 200:
+                if _COOL["step"] and time.time() > _COOL["until"] + 120:
+                    _COOL["step"] = 0
+                m = re.search(r"charset=([\w-]+)", r.headers.get("content-type", ""), re.I)
+                try:
+                    return r.data.decode(m.group(1) if m else "utf-8", errors="replace"), None
+                except LookupError:
+                    return r.data.decode("utf-8", errors="replace"), None
+            if r.status in GONE:
+                return None, f"HTTP {r.status}"
+            last = f"HTTP {r.status}"
+            if r.status in THROTTLED:
+                _slow_down()
         except Exception as e:  # timeouts, connection resets, DNS...
             last = f"{type(e).__name__}: {e}"
         if attempt < retries:
-            time.sleep(min(60, 3 * 2 ** attempt))
+            _pause(min(60, 3 * 2 ** attempt), should_stop)
     raise RuntimeError(last)
 
 
@@ -255,9 +346,9 @@ def main():
     p.add_argument("--output", type=Path, default=HERE / "output", help="folder for CSV files")
     p.add_argument("--done", type=Path, default=HERE / "done", help="finished sitemaps are moved here")
     p.add_argument("--parallel", type=int, default=5, help="sitemaps processed at the same time")
-    p.add_argument("--workers", type=int, default=12,
+    p.add_argument("--workers", type=int, default=48,
                    help="pages fetched at the same time, in total across all sitemaps")
-    p.add_argument("--delay", type=float, default=0.3, help="pause after each page, per worker (seconds)")
+    p.add_argument("--delay", type=float, default=0.0, help="pause after each page, per worker (seconds)")
     p.add_argument("--retries", type=int, default=4)
     p.add_argument("--timeout", type=int, default=30)
     p.add_argument("--limit", type=int, default=0, help="only the first N URLs (for testing; sitemap is not moved)")

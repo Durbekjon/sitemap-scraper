@@ -1,6 +1,8 @@
 PySide6-Essentials
 beautifulsoup4
 lxml
+cssselect
 openpyxl
 certifi
+urllib3
 pyinstaller
