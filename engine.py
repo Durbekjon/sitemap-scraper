@@ -16,7 +16,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from pathlib import Path
 
-from scrape_sitemaps import ORDER, START, columns_for, extract, fetch, load_sitemap, read_done
+from scrape_sitemaps import ORDER, START, columns_for, done_urls, extract_rows, fetch, load_sitemap
 
 APP_NAME = "Sitemap Scraper By Durbek & Bek"  # fixed; there is no setting that changes it
 # Folder where scrapes are stored. Kept under the first name of the app so that
@@ -29,6 +29,7 @@ DELAY = 0.0
 RETRIES = 3
 TIMEOUT = 30
 XLSX_CELL_LIMIT = 32767
+XLSX_ROW_LIMIT = 1_000_000
 
 
 def data_dir():
@@ -76,6 +77,40 @@ def scan_folder(folder):
     return valid, invalid
 
 
+SORT_LIMIT = 80 * 1024 * 1024   # results files up to this size are put back in sitemap order
+_SORT_LOCK = threading.Lock()   # one file at a time, to keep memory use low
+
+
+def _count_done(scrape_dir, sm):
+    try:
+        _, _, selectors = load_sitemap(scrape_dir / "sitemaps" / sm["name"])
+        return len(done_urls(scrape_dir / "output" / sm["out"], [ORDER, START] + columns_for(selectors)))
+    except Exception:
+        return 0
+
+
+def _restore_order(out, fields, urls):
+    """Rewrite the results in the sitemap's URL order (rows arrive in the
+    order pages finish downloading). Very large files are left as they are;
+    rows of one URL are always together and the order column still sorts them."""
+    if out.stat().st_size > SORT_LIMIT:
+        return
+    with _SORT_LOCK:
+        index = {u: i for i, u in enumerate(urls)}
+        col = fields.index(START)
+        with out.open(newline="", encoding="utf-8-sig") as f:
+            reader = csv.reader(f)
+            next(reader, None)
+            rows = [r for r in reader if len(r) > col]
+        rows.sort(key=lambda r: index.get(r[col], len(index)))   # stable: keeps table rows in page order
+        tmp = out.with_suffix(".tmp")
+        with tmp.open("w", newline="", encoding="utf-8-sig") as f:
+            w = csv.writer(f)
+            w.writerow(fields)
+            w.writerows(rows)
+        tmp.replace(out)
+
+
 class Store:
     def __init__(self):
         self.root = data_dir() / "scrapes"
@@ -101,7 +136,7 @@ class Store:
                 if sm["status"] in ("running", "queued"):
                     sm["status"] = "paused"
                 if sm["status"] != "done":
-                    sm["done"] = len(read_done(d / "output" / sm["out"]))
+                    sm["done"] = _count_done(d, sm)
             scrapes.append(s)
         return sorted(scrapes, key=lambda s: s["id"], reverse=True)
 
@@ -203,9 +238,7 @@ class Runner:
         _, urls, selectors = load_sitemap(d / "sitemaps" / sm["name"])
         fields = [ORDER, START] + columns_for(selectors)
         out = d / "output" / sm["out"]
-        done = read_done(out)
-        if done and list(next(iter(done.values())).keys()) != fields:
-            done = {}
+        done = done_urls(out, fields)   # only the URLs: rows stay on disk, not in memory
         todo = [u for u in urls if u not in done]
         sm["total"], sm["done"], sm["failed"] = len(urls), len(done), 0
         stamp = int(time.time())
@@ -225,11 +258,9 @@ class Runner:
                     raise
                 if DELAY:
                     time.sleep(DELAY)
-            row = dict.fromkeys(fields, "")
-            if html is not None:
-                row.update(extract(html, selectors))
-            row[ORDER], row[START] = f"{stamp}-{index[url]}", url
-            return row
+            found = extract_rows(html, selectors) if html is not None else [{}]
+            blank = dict.fromkeys(fields, "")
+            return [{**blank, **r, ORDER: f"{stamp}-{index[url]}", START: url} for r in found]
 
         mode = "a" if done else "w"
         with out.open(mode, newline="", encoding="utf-8-sig" if mode == "w" else "utf-8") as f:
@@ -240,21 +271,19 @@ class Runner:
                 futures = {pool.submit(work, u): u for u in todo}
                 for fut in as_completed(futures):
                     try:
-                        row = fut.result()
+                        rows = fut.result()
                     except _Stopped:
                         continue
                     except Exception:
                         sm["failed"] += 1
                         continue
-                    w.writerow(row)
+                    w.writerows(rows)
                     f.flush()
-                    done[futures[fut]] = row
+                    done.add(futures[fut])
                     sm["done"] = len(done)
+                    sm["rows"] = sm.get("rows", 0) + len(rows)
 
-        with out.open("w", newline="", encoding="utf-8-sig") as f:  # sitemap order
-            w = csv.DictWriter(f, fieldnames=fields)
-            w.writeheader()
-            w.writerows(done[u] for u in urls if u in done)
+        _restore_order(out, fields, urls)
 
         if len(done) == len(urls):
             sm["status"] = "done"
@@ -281,7 +310,13 @@ def export(store, scrape, dest, fmt):
             wb = Workbook(write_only=True)
             ws = wb.create_sheet("data")
             with src.open(newline="", encoding="utf-8-sig") as f:
-                for row in csv.reader(f):
+                header = None
+                for n, row in enumerate(csv.reader(f)):
+                    if header is None:
+                        header = row
+                    elif n % XLSX_ROW_LIMIT == 0:   # Excel sheets hold about a million rows
+                        ws = wb.create_sheet(f"data{n // XLSX_ROW_LIMIT + 1}")
+                        ws.append(header)
                     clean = []
                     for v in row:
                         v = ILLEGAL_CHARACTERS_RE.sub("", v)

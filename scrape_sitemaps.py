@@ -15,8 +15,8 @@ interrupted or some URLs fail, just run it again: it continues where it
 stopped and only fetches what is missing.
 
 Supports flat sitemaps (all selectors directly under _root) with selector
-types SelectorText, SelectorHTML, SelectorElementAttribute, SelectorLink and
-SelectorImage. Sitemaps that need clicking, scrolling, pagination or nested
+types SelectorText, SelectorHTML, SelectorElementAttribute, SelectorLink,
+SelectorImage and SelectorTable. Sitemaps that need clicking, scrolling, pagination or nested
 selectors are skipped with a message instead of being scraped wrongly.
 
 Requires: pip3 install beautifulsoup4 lxml urllib3 certifi
@@ -68,7 +68,7 @@ USER_AGENT = (
 )
 SUPPORTED = {
     "SelectorText", "SelectorHTML", "SelectorElementAttribute",
-    "SelectorLink", "SelectorImage",
+    "SelectorLink", "SelectorImage", "SelectorTable",
 }
 GONE = {404, 410}  # page does not exist: record an empty row, don't retry
 ORDER, START = "web-scraper-order", "web-scraper-start-url"
@@ -95,9 +95,16 @@ def load_sitemap(path):
     return data.get("_id") or path.stem, urls, selectors
 
 
+def table_columns(sel):
+    return [c["name"] for c in sel.get("columns", []) if c.get("extract", True)]
+
+
 def columns_for(selectors):
     cols = []
     for s in selectors:
+        if s["type"] == "SelectorTable":
+            cols.extend(table_columns(s))
+            continue
         cols.append(s["id"])
         if s["type"] == "SelectorLink":
             cols.append(s["id"] + "-href")
@@ -174,6 +181,61 @@ def _extract_fast(html, selectors):
             nodes.append(node)
         _fill(row, sel, nodes)
     return row
+
+
+def _text(el):
+    return el.text_content().strip()
+
+
+def _table_rows(doc, sel):
+    """Rows of a SelectorTable: one dict per data row, keyed by column name.
+    Columns are matched to cells by the text of the header row, as Web Scraper does."""
+    key = ("table", sel["selector"], sel.get("tableHeaderRowSelector"), sel.get("tableDataRowSelector"))
+    if key not in _XPATH:
+        tr = HTMLTranslator()
+        _XPATH[key] = (
+            tr.css_to_xpath(sel["selector"]),
+            tr.css_to_xpath(sel.get("tableHeaderRowSelector") or "tr:nth-of-type(1)"),
+            tr.css_to_xpath(sel.get("tableDataRowSelector") or "tr"),
+        )
+    table_xp, head_xp, data_xp = _XPATH[key]
+    wanted = [(c["header"].strip(), c["name"]) for c in sel.get("columns", []) if c.get("extract", True)]
+    out = []
+    tables = doc.xpath(table_xp)
+    for table in tables[:1]:
+        head = table.xpath(head_xp)
+        if not head:
+            continue
+        head = head[0]
+        position = {}
+        for i, cell in enumerate(head.xpath("./td|./th")):
+            position.setdefault(_text(cell), i)
+        for tr_el in table.xpath(data_xp):
+            if tr_el is head:
+                continue
+            cells = tr_el.xpath("./td|./th")
+            if not cells:
+                continue
+            out.append({name: (_text(cells[position[h]]) if h in position and position[h] < len(cells) else "")
+                        for h, name in wanted})
+    if not is_multiple(sel):
+        out = out[:1]
+    return out
+
+
+def extract_rows(html, selectors):
+    """All output rows for one page. A page gives one row, unless it has a
+    table selector: then one row per table row, with the other columns repeated."""
+    tables = [s for s in selectors if s["type"] == "SelectorTable"]
+    rows = [extract(html, [s for s in selectors if s["type"] != "SelectorTable"])]
+    if tables:
+        if not FAST:
+            raise RuntimeError("table selectors need the lxml and cssselect libraries")
+        doc = lxml.html.document_fromstring(html)
+        for sel in tables:
+            found = _table_rows(doc, sel) or [dict.fromkeys(table_columns(sel), "")]
+            rows = [{**base, **r} for base in rows for r in found]
+    return rows
 
 
 def extract(html, selectors):
@@ -259,7 +321,23 @@ def read_done(csv_path):
     if not csv_path.exists():
         return {}
     with csv_path.open(newline="", encoding="utf-8-sig") as f:
-        return {r[START]: r for r in csv.DictReader(f) if r.get(START)}
+        done = {}
+        for r in csv.DictReader(f):
+            if r.get(START):
+                done.setdefault(r[START], []).append(r)
+        return done
+
+
+def done_urls(csv_path, fields):
+    """URLs already saved in a results file (empty if its columns differ)."""
+    if not csv_path.exists():
+        return set()
+    with csv_path.open(newline="", encoding="utf-8-sig") as f:
+        reader = csv.reader(f)
+        if next(reader, None) != fields:
+            return set()
+        col = fields.index(START)
+        return {r[col] for r in reader if len(r) > col and r[col]}
 
 
 def run_sitemap(path, args):
@@ -274,7 +352,7 @@ def run_sitemap(path, args):
     out = args.output / f"{sid}.csv"
     failed_file = args.output / f"{sid}_failed.txt"
     done = read_done(out)
-    if done and list(next(iter(done.values())).keys()) != fields:
+    if done and list(next(iter(done.values()))[0].keys()) != fields:
         log("existing CSV has different columns; starting it over")
         done = {}
     todo = [u for u in urls if u not in done]
@@ -289,11 +367,9 @@ def run_sitemap(path, args):
         with GATE:  # shared by all sitemaps running in parallel
             html, reason = fetch(url, args.retries, args.timeout)
             time.sleep(args.delay)
-        row = dict.fromkeys(fields, "")
-        if html is not None:
-            row.update(extract(html, selectors))
-        row[ORDER], row[START] = f"{stamp}-{index[url]}", url
-        return row, reason
+        found = extract_rows(html, selectors) if html is not None else [{}]
+        rows = [{**dict.fromkeys(fields, ""), **r, ORDER: f"{stamp}-{index[url]}", START: url} for r in found]
+        return rows, reason
 
     mode = "a" if done else "w"
     with out.open(mode, newline="", encoding="utf-8-sig" if mode == "w" else "utf-8") as f:
@@ -305,11 +381,11 @@ def run_sitemap(path, args):
             for n, fut in enumerate(as_completed(futures), 1):
                 url = futures[fut]
                 try:
-                    row, reason = fut.result()
+                    rows, reason = fut.result()
                     with lock:
-                        w.writerow(row)
+                        w.writerows(rows)
                         f.flush()
-                        done[url] = row
+                        done[url] = rows
                     if reason:
                         gone.append((url, reason))
                 except Exception as e:
@@ -321,15 +397,16 @@ def run_sitemap(path, args):
     with out.open("w", newline="", encoding="utf-8-sig") as f:
         w = csv.DictWriter(f, fieldnames=fields)
         w.writeheader()
-        w.writerows(done[u] for u in urls if u in done)
+        for u in urls:
+            w.writerows(done.get(u, ()))
 
     if failed:
         failed_file.write_text("".join(f"{u}\t{why}\n" for u, why in failed), encoding="utf-8")
     elif failed_file.exists():
         failed_file.unlink()
 
-    empty = sum(1 for u in urls if u in done and not any(done[u][c] for c in fields[2:]))
-    log(f"saved {len(done)} rows -> {out}")
+    empty = sum(1 for u in urls if u in done and not any(r[c] for r in done[u] for c in fields[2:]))
+    log(f"saved {sum(len(v) for v in done.values())} rows for {len(done)} URLs -> {out}")
     if gone:
         log(f"{len(gone)} pages no longer exist (blank rows): " + ", ".join(u for u, _ in gone[:5])
               + (" ..." if len(gone) > 5 else ""))
