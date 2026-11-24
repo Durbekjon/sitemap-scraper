@@ -5,4 +5,6 @@ cssselect
 openpyxl
 certifi
 urllib3
+patchright
+camoufox[geoip]
 pyinstaller

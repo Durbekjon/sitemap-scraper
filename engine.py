@@ -9,14 +9,21 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import threading
 import time
+import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from pathlib import Path
 
-from scrape_sitemaps import ORDER, START, columns_for, done_urls, extract_rows, fetch, load_sitemap
+from scrape_sitemaps import (
+    ORDER, START, BeautifulSoup, PARSER, FLARESOLVERR_URL,
+    columns_for, done_urls, extract_rows, fetch, load_sitemap,
+    _has_click_selectors, _extract_clicked,
+    _fetch_flaresolverr, _fetch_flaresolverr_expanded,
+)
 
 APP_NAME = "Sitemap Scraper By Durbek & Bek"  # fixed; there is no setting that changes it
 # Folder where scrapes are stored. Kept under the first name of the app so that
@@ -47,15 +54,24 @@ def data_dir():
 
 
 def scan_folder(folder):
-    """Validate every .txt/.json file in a folder.
+    """Validate every .txt/.json file in a folder (see scan_files)."""
+    return scan_files(Path(folder).iterdir())
+
+
+def scan_files(files):
+    """Validate the given .txt/.json sitemap files.
     Returns (valid, invalid): valid sitemaps as dicts, invalid as (file, reason)."""
-    valid, invalid, seen = [], [], set()
+    valid, invalid, seen, names = [], [], set(), set()
     def natural(p):  # ..._6 before ..._55
         return [int(x) if x.isdigit() else x.lower() for x in re.split(r"(\d+)", p.name)]
 
-    for f in sorted(Path(folder).iterdir(), key=natural):
+    for f in sorted({Path(f) for f in files}, key=natural):
         if not f.is_file() or f.suffix.lower() not in (".txt", ".json"):
             continue
+        if f.name in names:
+            invalid.append((f.name, "another chosen file has the same name"))
+            continue
+        names.add(f.name)
         try:
             sid, urls, selectors = load_sitemap(f)
         except json.JSONDecodeError:
@@ -75,6 +91,150 @@ def scan_folder(folder):
             "done": 0, "failed": 0, "status": "ready",
         })
     return valid, invalid
+
+
+def _source_name(source):
+    if isinstance(source, (list, tuple)):
+        paths = [Path(p) for p in source]
+        return paths[0].stem if len(paths) == 1 else paths[0].parent.name
+    return Path(source).name
+
+
+def _source_text(source):
+    if isinstance(source, (list, tuple)):
+        return "; ".join(str(p) for p in source)
+    return str(source)
+
+
+# ------------------------------------------------------------ FlareSolverr --
+
+FLARESOLVERR_CONTAINER = "flaresolverr"
+FLARESOLVERR_IMAGE = "ghcr.io/flaresolverr/flaresolverr:latest"
+
+
+def _no_window():
+    # keep console windows from flashing up on Windows
+    return {"creationflags": 0x08000000} if sys.platform == "win32" else {}
+
+
+def _docker_exe():
+    exe = shutil.which("docker")
+    if exe:
+        return exe
+    for c in ("/usr/local/bin/docker", "/opt/homebrew/bin/docker",
+              "/Applications/Docker.app/Contents/Resources/bin/docker",
+              r"C:\Program Files\Docker\Docker\resources\bin\docker.exe"):
+        if Path(c).exists():
+            return c
+    return None
+
+
+def _docker(*args, timeout=20):
+    exe = _docker_exe()
+    if not exe:
+        return None
+    try:
+        return subprocess.run([exe, *args], capture_output=True, text=True,
+                              timeout=timeout, **_no_window())
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def flaresolverr_running():
+    """True if FlareSolverr answers (or is turned off in the scraper)."""
+    if not FLARESOLVERR_URL:
+        return True
+    base = FLARESOLVERR_URL.rsplit("/v1", 1)[0] + "/"
+    try:
+        with urllib.request.urlopen(base, timeout=3) as r:
+            return r.status == 200
+    except Exception:
+        return False
+
+
+def docker_installed():
+    return _docker_exe() is not None
+
+
+def docker_download_url():
+    import platform
+    if sys.platform == "darwin":
+        arch = "arm64" if platform.machine() == "arm64" else "amd64"
+        return f"https://desktop.docker.com/mac/main/{arch}/Docker.dmg"
+    if sys.platform == "win32":
+        return "https://desktop.docker.com/win/main/amd64/Docker%20Desktop%20Installer.exe"
+    return "https://docs.docker.com/desktop/"
+
+
+def _brew_exe():
+    for c in (shutil.which("brew"), "/opt/homebrew/bin/brew", "/usr/local/bin/brew"):
+        if c and Path(c).exists():
+            return c
+    return None
+
+
+def docker_install_command():
+    """Shell command that installs Docker Desktop, or None if this computer has no
+    package manager we can use (Homebrew on Mac, winget on Windows)."""
+    if sys.platform == "darwin":
+        brew = _brew_exe()
+        return f'"{brew}" install --cask docker' if brew else None
+    if sys.platform == "win32":
+        if shutil.which("winget"):
+            return ("winget install -e --id Docker.DockerDesktop "
+                    "--accept-package-agreements --accept-source-agreements")
+    return None
+
+
+def run_install_in_terminal(cmd):
+    """Run the install command in a visible terminal window, so the user can see it
+    and type their password if asked. Returns False if it could not be opened."""
+    try:
+        if sys.platform == "darwin":
+            script = cmd.replace("\\", "\\\\").replace('"', '\\"')
+            return subprocess.run(["osascript", "-e",
+                f'tell application "Terminal" to do script "{script}"',
+                "-e", 'tell application "Terminal" to activate']).returncode == 0
+        if sys.platform == "win32":
+            subprocess.Popen(["cmd", "/c", "start", "Install Docker", "cmd", "/k", cmd])
+            return True
+    except OSError:
+        pass
+    return False
+
+
+def docker_running():
+    r = _docker("info", timeout=15)
+    return bool(r) and r.returncode == 0
+
+
+def launch_docker():
+    """Ask the OS to start Docker Desktop. Returns False if it cannot be found."""
+    try:
+        if sys.platform == "darwin":
+            return subprocess.run(["open", "-a", "Docker"]).returncode == 0
+        if sys.platform == "win32":
+            exe = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Docker/Docker/Docker Desktop.exe"
+            if not exe.exists():
+                return False
+            subprocess.Popen([str(exe)], **_no_window())
+            return True
+        return subprocess.run(["systemctl", "--user", "start", "docker-desktop"]).returncode == 0
+    except OSError:
+        return False
+
+
+def start_flaresolverr():
+    """Start the FlareSolverr container, creating it if needed.
+    Returns (ok, message). The first creation downloads the image (can take minutes)."""
+    r = _docker("start", FLARESOLVERR_CONTAINER)
+    if r and r.returncode == 0:
+        return True, ""
+    r = _docker("run", "-d", "--name", FLARESOLVERR_CONTAINER, "-p", "8191:8191",
+                "--restart", "unless-stopped", FLARESOLVERR_IMAGE, timeout=900)
+    if r and r.returncode == 0:
+        return True, ""
+    return False, (r.stderr.strip() if r else "docker did not respond")
 
 
 SORT_LIMIT = 80 * 1024 * 1024   # results files up to this size are put back in sitemap order
@@ -140,7 +300,8 @@ class Store:
             scrapes.append(s)
         return sorted(scrapes, key=lambda s: s["id"], reverse=True)
 
-    def create(self, folder, valid):
+    def create(self, source, valid):
+        """source: the folder or file(s) the sitemaps came from (used for the name)."""
         now = datetime.now()
         sid = now.strftime("%Y%m%d-%H%M%S")
         d = self.root / sid
@@ -151,7 +312,7 @@ class Store:
             shutil.copyfile(v["path"], d / "sitemaps" / v["name"])
             sitemaps.append({k: v[k] for k in v if k != "path"})
         scrape = {
-            "id": sid, "name": Path(folder).name, "source": str(folder),
+            "id": sid, "name": _source_name(source), "source": _source_text(source),
             "created": now.strftime("%Y-%m-%d %H:%M"), "status": "ready",
             "sitemaps": sitemaps,
         }
@@ -244,21 +405,46 @@ class Runner:
         stamp = int(time.time())
         index = {u: i + 1 for i, u in enumerate(urls)}
 
+        use_clicks = _has_click_selectors(selectors)
+        _click_ids_set = {s["id"] for s in selectors if s["type"] == "SelectorElementClick"}
+        _leaf_ids = frozenset(
+            s["id"] for s in selectors
+            if s["type"] != "SelectorElementClick"
+            and any(p in _click_ids_set for p in s.get("parentSelectors", ["_root"]))
+        )
+
         def work(url):
             if stop.is_set():
                 raise _Stopped()
             with gate:
                 if stop.is_set():
                     raise _Stopped()
-                try:
-                    html, _reason = fetch(url, RETRIES, TIMEOUT, stop.is_set)
-                except Exception:
-                    if stop.is_set():
-                        raise _Stopped()
-                    raise
+                if use_clicks:
+                    static_ok = False
+                    if FLARESOLVERR_URL and _leaf_ids:
+                        try:
+                            html = _fetch_flaresolverr(url, TIMEOUT)
+                            if BeautifulSoup(html, PARSER).select("[data-toggle-maker]"):
+                                html = _fetch_flaresolverr_expanded(url, TIMEOUT)
+                            static_rows = _extract_clicked(html, selectors)
+                            if any(r.get(lid) for r in static_rows for lid in _leaf_ids):
+                                found = static_rows
+                                static_ok = True
+                        except Exception:
+                            pass
+                    if not static_ok:
+                        from scrape_sitemaps import _fetch_browser_rows
+                        found = _fetch_browser_rows(url, selectors, TIMEOUT, stop.is_set)
+                else:
+                    try:
+                        html, _reason = fetch(url, RETRIES, TIMEOUT, stop.is_set)
+                    except Exception:
+                        if stop.is_set():
+                            raise _Stopped()
+                        raise
+                    found = extract_rows(html, selectors) if html is not None else [{}]
                 if DELAY:
                     time.sleep(DELAY)
-            found = extract_rows(html, selectors) if html is not None else [{}]
             blank = dict.fromkeys(fields, "")
             return [{**blank, **r, ORDER: f"{stamp}-{index[url]}", START: url} for r in found]
 

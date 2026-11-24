@@ -9,7 +9,7 @@ from PySide6.QtCore import QPointF, Qt, QTimer, QUrl
 from PySide6.QtGui import QColor, QDesktopServices, QIcon, QPainter, QPalette, QPen, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QDialog, QFileDialog, QFrame, QHBoxLayout,
-    QHeaderView, QLabel, QMainWindow, QMessageBox, QProgressBar, QPushButton,
+    QHeaderView, QLabel, QMainWindow, QMessageBox, QProgressDialog, QProgressBar, QPushButton,
     QSplitter, QStackedWidget, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
@@ -297,7 +297,7 @@ def cell_widget(table, row, col, cls):
 # ---------------------------------------------------------------- dialogs --
 
 class ReviewDialog(QDialog):
-    """Shows what was found in the chosen folder before scraping starts."""
+    """Shows what was found in the chosen files before scraping starts."""
 
     def __init__(self, parent, folder, valid, invalid):
         super().__init__(parent)
@@ -473,7 +473,7 @@ class MainWindow(QMainWindow):
         el.setSpacing(8)
         el.addStretch()
         for w in (label("No scrapes yet", "emptyTitle"),
-                  label("Click “New scrape” and choose a folder with sitemap files.", "muted")):
+                  label("Click “New scrape” and choose your .txt or .json sitemap files.", "muted")):
             w.setAlignment(Qt.AlignCenter)
             el.addWidget(w)
         el.addStretch()
@@ -590,22 +590,26 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------ actions --
 
     def new_scrape(self):
-        folder = QFileDialog.getExistingDirectory(self, "Choose a folder with sitemap files")
-        if not folder:
+        files, _ = QFileDialog.getOpenFileNames(
+            self, "Choose sitemap files", "", "Sitemap files (*.txt *.json);;All files (*)")
+        if not files:
             return
         try:
-            valid, invalid = engine.scan_folder(folder)
+            valid, invalid = engine.scan_files(files)
         except OSError as e:
-            QMessageBox.warning(self, APP_NAME, f"Could not read the folder:\n{e}")
+            QMessageBox.warning(self, APP_NAME, f"Could not read the files:\n{e}")
             return
         if not valid:
-            why = "\n".join(f"• {n}: {w}" for n, w in invalid[:15]) or "It has no .txt or .json files."
-            QMessageBox.warning(self, APP_NAME, f"No sitemap files found in:\n{folder}\n\n{why}")
+            why = "\n".join(f"• {n}: {w}" for n, w in invalid[:15]) or "Choose .txt or .json files."
+            QMessageBox.warning(self, APP_NAME, f"No usable sitemap files were chosen.\n\n{why}")
             return
-        dlg = ReviewDialog(self, folder, valid, invalid)
+        where = files[0] if len(files) == 1 else f"{len(files)} files from {Path(files[0]).parent}"
+        dlg = ReviewDialog(self, where, valid, invalid)
         if dlg.exec() != QDialog.Accepted or not dlg.selected():
             return
-        scrape = self.store.create(folder, dlg.selected())
+        if not self.ensure_flaresolverr():
+            return
+        scrape = self.store.create(files, dlg.selected())
         self.scrapes.insert(0, scrape)
         self.table.setRowCount(0)
         self.refresh()
@@ -613,9 +617,102 @@ class MainWindow(QMainWindow):
         self.runner.start(scrape)
         self.refresh()
 
+    def _wait(self, text, done, seconds, work=None):
+        """Show a small busy dialog until done() is true (or time runs out).
+        work, if given, runs in a thread first. Returns done()."""
+        import threading
+        dlg = QProgressDialog(text, "Cancel", 0, 0, self)
+        dlg.setWindowTitle(APP_NAME)
+        dlg.setWindowModality(Qt.WindowModal)
+        dlg.setMinimumDuration(0)
+        dlg.show()
+        t = threading.Thread(target=work, daemon=True) if work else None
+        if t:
+            t.start()
+        end = time.time() + seconds
+        try:
+            while time.time() < end and not dlg.wasCanceled():
+                if (not t or not t.is_alive()) and done():
+                    return True
+                for _ in range(20):
+                    QApplication.processEvents()
+                    time.sleep(0.05)
+            return done()
+        finally:
+            dlg.close()
+
+    def install_docker(self):
+        """Docker is missing: offer to install it or open the download page.
+        Returns True once Docker is installed."""
+        cmd = engine.docker_install_command()
+        box = QMessageBox(self)
+        box.setWindowTitle(APP_NAME)
+        box.setIcon(QMessageBox.Question)
+        box.setText("Docker is not installed. It is needed to run FlareSolverr, "
+                    "which gets pages past Cloudflare.")
+        box.setInformativeText(
+            "“Install for me” opens a terminal window that installs Docker Desktop "
+            f"({cmd.split()[0].strip(chr(34)).rsplit('/', 1)[-1]}). You may be asked for your password. "
+            "Then open Docker once and accept its terms.\n\n"
+            "Docker Desktop is free for personal use and small companies; larger companies need a paid plan."
+            if cmd else
+            "Download and install Docker Desktop, open it once and accept its terms, then start the scrape again.")
+        install_btn = box.addButton("Install for me", QMessageBox.AcceptRole) if cmd else None
+        page_btn = box.addButton("Open download page", QMessageBox.ActionRole)
+        box.addButton(QMessageBox.Cancel)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked is page_btn:
+            QDesktopServices.openUrl(QUrl(engine.docker_download_url()))
+            return False
+        if install_btn is None or clicked is not install_btn:
+            return False
+        if not engine.run_install_in_terminal(cmd):
+            QMessageBox.warning(self, APP_NAME, f"Could not open a terminal. Run this yourself:\n\n{cmd}")
+            return False
+        if not self._wait("Installing Docker Desktop… follow the terminal window.",
+                          engine.docker_installed, 30 * 60):
+            QMessageBox.information(self, APP_NAME,
+                "Docker is not installed yet. When the install finishes, start the scrape again.")
+            return False
+        return True
+
+    def ensure_flaresolverr(self):
+        """FlareSolverr gets pages past Cloudflare. If it is not running, offer to
+        start Docker and the FlareSolverr container. Returns True to go ahead."""
+        if engine.flaresolverr_running():
+            return True
+        ask = QMessageBox.question(
+            self, APP_NAME,
+            "FlareSolverr is not running. Without it, pages protected by Cloudflare will fail.\n\n"
+            "Start Docker and FlareSolverr now?",
+            QMessageBox.Yes | QMessageBox.No | QMessageBox.Cancel, QMessageBox.Yes)
+        if ask == QMessageBox.Cancel:
+            return False
+        if ask == QMessageBox.No:
+            return True
+        if not engine.docker_installed() and not self.install_docker():
+            return False
+        if not engine.docker_running():
+            if not engine.launch_docker():
+                QMessageBox.warning(self, APP_NAME, "Could not start Docker Desktop. Start it yourself, then try again.")
+                return False
+            if not self._wait("Starting Docker… (the first time, accept its terms in the Docker window)", engine.docker_running, 600):
+                QMessageBox.warning(self, APP_NAME, "Docker did not start in time. Start it yourself, then try again.")
+                return False
+        result = {}
+        def work():
+            result["ok"], result["msg"] = engine.start_flaresolverr()
+        ok = self._wait("Starting FlareSolverr… (the first time it downloads it, this can take a few minutes)",
+                        lambda: result.get("ok") is False or engine.flaresolverr_running(), 900, work)
+        if ok and result.get("ok") is not False and engine.flaresolverr_running():
+            return True
+        QMessageBox.warning(self, APP_NAME, "FlareSolverr could not be started.\n\n" + result.get("msg", "It did not respond in time."))
+        return False
+
     def start_selected(self):
         s = self.selected()
-        if s:
+        if s and self.ensure_flaresolverr():
             self.runner.start(s)
             self.refresh()
 

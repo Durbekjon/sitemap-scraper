@@ -23,6 +23,7 @@ Requires: pip3 install beautifulsoup4 lxml urllib3 certifi
 """
 import argparse
 import csv
+import queue
 import json
 import re
 import shutil
@@ -52,6 +53,20 @@ try:  # optional fast path, see _extract_fast()
 except ImportError:
     FAST = False
 
+try:
+    from patchright.sync_api import sync_playwright as _sync_playwright
+    _PATCHRIGHT = True
+except ImportError:
+    _PATCHRIGHT = False
+
+try:
+    from camoufox.sync_api import Camoufox as _Camoufox
+    _CAMOUFOX = True
+except ImportError:
+    _CAMOUFOX = False
+
+FLARESOLVERR_URL = "http://localhost:8191/v1"   # set to "" to disable
+
 # scraped cells (HTML tables) can be far longer than csv's default 128 KB limit
 csv.field_size_limit(2 ** 31 - 1)
 
@@ -68,7 +83,7 @@ USER_AGENT = (
 )
 SUPPORTED = {
     "SelectorText", "SelectorHTML", "SelectorElementAttribute",
-    "SelectorLink", "SelectorImage", "SelectorTable",
+    "SelectorLink", "SelectorImage", "SelectorTable", "SelectorElementClick",
 }
 GONE = {404, 410}  # page does not exist: record an empty row, don't retry
 ORDER, START = "web-scraper-order", "web-scraper-start-url"
@@ -85,11 +100,13 @@ def load_sitemap(path):
     selectors = data.get("selectors") or []
     if not urls or not selectors:
         raise ValueError("no startUrl or no selectors")
+    click_ids = {s["id"] for s in selectors if s.get("type") == "SelectorElementClick"}
     for s in selectors:
         if s.get("type") not in SUPPORTED:
             raise ValueError(f"selector {s.get('id')}: type {s.get('type')} is not supported")
-        if s.get("parentSelectors", ["_root"]) != ["_root"]:
-            raise ValueError(f"selector {s.get('id')}: nested selectors are not supported")
+        for p in s.get("parentSelectors", ["_root"]):
+            if p not in ("_root", "_parent_") and p not in click_ids:
+                raise ValueError(f"selector {s.get('id')}: nested selectors are not supported")
     # keep order, drop duplicate URLs
     urls = list(dict.fromkeys(u.strip() for u in urls if u and u.strip()))
     return data.get("_id") or path.stem, urls, selectors
@@ -102,6 +119,8 @@ def table_columns(sel):
 def columns_for(selectors):
     cols = []
     for s in selectors:
+        if s["type"] == "SelectorElementClick":
+            continue
         if s["type"] == "SelectorTable":
             cols.extend(table_columns(s))
             continue
@@ -247,12 +266,561 @@ def extract(html, selectors):
     return extract_slow(html, selectors)
 
 
+def _has_click_selectors(selectors):
+    return any(s["type"] == "SelectorElementClick" for s in selectors)
+
+
+def _click_order(selectors):
+    """Return SelectorElementClick selectors in execution order (parents before children)."""
+    click_map = {s["id"]: s for s in selectors if s["type"] == "SelectorElementClick"}
+    ordered, seen = [], set()
+
+    def visit(sid):
+        if sid in seen or sid not in click_map:
+            return
+        seen.add(sid)
+        for p in click_map[sid].get("parentSelectors", []):
+            visit(p)
+        ordered.append(click_map[sid])
+
+    for sid in click_map:
+        visit(sid)
+    return ordered
+
+
+def _extract_clicked(html, selectors):
+    """Extract data from a fully click-expanded page.
+    Root selectors produce one shared value per URL; click-chain leaf selectors
+    produce one row per matched element (all expansions visible at once)."""
+    click_ids = {s["id"] for s in selectors if s["type"] == "SelectorElementClick"}
+    root_sels = [s for s in selectors
+                 if s["type"] != "SelectorElementClick"
+                 and all(p in ("_root", "_parent_") for p in s.get("parentSelectors", ["_root"]))]
+    leaf_sels = [s for s in selectors
+                 if s["type"] != "SelectorElementClick"
+                 and any(p in click_ids for p in s.get("parentSelectors", ["_root"]))]
+
+    shared = extract(html, root_sels) if root_sels else {}
+
+    if not leaf_sels:
+        return [shared] if shared else [{}]
+
+    soup = BeautifulSoup(html, PARSER)
+    per_col = {}
+    for sel in leaf_sels:
+        found = soup.select(sel["selector"])
+        vals = [value_of(el, sel) for el in found]
+        key = sel["id"] + ("-src" if sel["type"] == "SelectorImage" else "")
+        per_col[key] = vals
+        if sel["type"] == "SelectorLink":
+            per_col[sel["id"] + "-href"] = [el.get("href", "") for el in found]
+
+    max_len = max((len(v) for v in per_col.values()), default=0)
+    if max_len == 0:
+        return [shared]
+
+    rows = []
+    for i in range(max_len):
+        row = dict(shared)
+        for key, vals in per_col.items():
+            row[key] = vals[i] if i < len(vals) else ""
+        rows.append(row)
+    return rows
+
+
 # ---------------------------------------------------------------- network --
 
 _POOL = None
 _POOL_LOCK = threading.Lock()
 _COOL = {"until": 0.0, "step": 0}   # shared slow-down when the site says "too many requests"
 THROTTLED = {429, 503}
+
+# ---------------------------------------------------------- browser fallback --
+# Used when Cloudflare Turnstile blocks the plain HTTP request.
+#
+# Playwright's sync API uses greenlets internally and cannot be called from
+# multiple threads at once.  All browser work therefore runs in one dedicated
+# daemon thread; worker threads submit (url, timeout) via a queue and block
+# on a threading.Event until the result arrives.
+
+_CF_MARKERS = (
+    "window._cf_chl_opt",
+    "<title>Just a moment...",
+)
+
+_CF_SITEKEY_RE = re.compile(r'data-sitekey=["\']([^"\']{20,})["\']', re.IGNORECASE)
+
+# Minimal HTML that loads the Turnstile widget for a given sitekey.
+# Served at the actual target URL via page.route so the domain context is correct
+# and Cloudflare sets cf_clearance for that domain after solving.
+_TURNSTILE_TEMPLATE = """\
+<!DOCTYPE html><html><body>
+<div id="cf"></div>
+<script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></script>
+<script>
+window.onload = function() {{
+  turnstile.render('#cf', {{
+    sitekey: '{sitekey}',
+    callback: function(t) {{
+      var i = document.createElement('input');
+      i.name = 'cf-turnstile-response'; i.value = t;
+      document.body.appendChild(i);
+    }}
+  }});
+}};
+</script>
+</body></html>"""
+
+_BW_QUEUE   = None             # queue.Queue, set by the browser thread on startup
+_BW_THREAD  = None
+_BW_T_LOCK  = threading.Lock()
+_BW_SEM     = threading.Semaphore(3)   # at most 3 URLs waiting in the queue at once
+
+# FlareSolverr CF-clearance cookies cached per domain so each URL doesn't re-solve.
+# Entry: domain -> {"cookies": [...], "ua": "...", "ts": float}
+_FS_COOKIE_CACHE: dict = {}
+_FS_COOKIE_CACHE_TTL = 1500  # seconds (~25 min; CF clearance lasts ~30 min)
+
+
+def _is_cf_page(html):
+    return any(m in html for m in _CF_MARKERS)
+
+
+def _flaresolverr_fetch(url, timeout):
+    """Fetch a URL through FlareSolverr. Returns solution dict with 'response',
+    'cookies', and 'userAgent' keys."""
+    import urllib.request as _ur, json as _js
+    payload = _js.dumps({
+        "cmd": "request.get",
+        "url": url,
+        "maxTimeout": max(timeout, 30) * 1000,
+    }).encode()
+    req = _ur.Request(
+        FLARESOLVERR_URL,
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with _ur.urlopen(req, timeout=max(timeout, 30) + 30) as resp:
+        data = _js.loads(resp.read())
+    if data.get("status") != "ok":
+        raise RuntimeError(data.get("message", "FlareSolverr error"))
+    return data["solution"]
+
+
+def _ensure_no_cf(page, url, ctx=None, timeout=30):
+    """If the current page shows a CF challenge, attempt to resolve it in-place.
+    If FlareSolverr is configured, tries it first (inject cookies into ctx).
+    Raises RuntimeError if the challenge is not cleared after retries."""
+    html = page.content()
+    if not _is_cf_page(html):
+        return
+
+    # Try FlareSolverr first — gets cf_clearance for Chrome-based browsers
+    if FLARESOLVERR_URL and ctx is not None:
+        try:
+            fs_data = _flaresolverr_fetch(url, timeout)
+            cookies = fs_data.get("cookies", [])
+            ua = fs_data.get("userAgent", "")
+            if cookies:
+                from urllib.parse import urlparse as _urlparse
+                import time as _time
+                domain = _urlparse(url).netloc
+                _FS_COOKIE_CACHE[domain] = {"cookies": cookies, "ua": ua, "ts": _time.time()}
+                ctx.add_cookies(cookies)
+                if ua:
+                    # reload with FlareSolverr's UA so CF sees consistent fingerprint
+                    try:
+                        ctx.set_extra_http_headers({"User-Agent": ua})
+                    except Exception:
+                        pass
+                page.goto(url, timeout=30_000, wait_until="domcontentloaded")
+                if not _is_cf_page(page.content()):
+                    return
+        except Exception:
+            pass
+
+    m = _CF_SITEKEY_RE.search(html)
+    sitekey = m.group(1) if m else None
+
+    if sitekey:
+        tpl = _TURNSTILE_TEMPLATE.format(sitekey=sitekey)
+        page.route(url, lambda route: route.fulfill(
+            content_type="text/html; charset=utf-8", body=tpl))
+        page.goto(url, timeout=30_000, wait_until="domcontentloaded")
+        token = ""
+        for _ in range(60):
+            try:
+                token = page.evaluate(
+                    "() => { var e = document.querySelector"
+                    "('[name=cf-turnstile-response]'); return e ? e.value : ''; }"
+                )
+            except Exception:
+                token = ""
+            if token:
+                break
+            try:
+                page.click("iframe[src*='challenges.cloudflare.com']", timeout=100)
+            except Exception:
+                pass
+            page.wait_for_timeout(500)
+        page.unroute(url)
+
+    page.goto(url, timeout=30_000, wait_until="domcontentloaded")
+    for _ in range(20):
+        if not _is_cf_page(page.content()):
+            return
+        page.wait_for_timeout(1000)
+    raise RuntimeError("Cloudflare challenge not resolved")
+
+
+def _solve_and_fetch(browser, url, timeout):
+    import time as _time
+    from urllib.parse import urlparse as _urlparse
+    ctx = browser.new_context()
+    try:
+        domain = _urlparse(url).netloc
+        cached = _FS_COOKIE_CACHE.get(domain)
+        if cached and (_time.time() - cached["ts"]) < _FS_COOKIE_CACHE_TTL:
+            try:
+                ctx.add_cookies(cached["cookies"])
+                if cached["ua"]:
+                    ctx.set_extra_http_headers({"User-Agent": cached["ua"]})
+            except Exception:
+                pass
+        page = ctx.new_page()
+        page.goto(url, timeout=30_000, wait_until="domcontentloaded")
+        _ensure_no_cf(page, url, ctx=ctx, timeout=timeout)
+        try:
+            page.wait_for_load_state("networkidle", timeout=15_000)
+        except Exception:
+            pass
+        html = page.content()
+        if _is_cf_page(html):
+            raise RuntimeError("Cloudflare challenge not resolved")
+        return html
+    finally:
+        ctx.close()
+
+
+_OVERLAY_DISMISS_JS = """
+(function() {
+    // Click cookie/consent accept buttons — try specific selectors first
+    var acceptSelectors = [
+        'button[data-cookies="allow_all_cookies"]',
+        'button[data-action*="accept"]',
+        'button[id*="accept"]',
+        '#onetrust-accept-btn-handler',
+        '.cookie-accept', '#cookie-accept',
+        '#CybotCookiebotDialogBodyButtonAccept',
+        'button[class*="accept"]',
+    ];
+    var accepted = false;
+    for (var i = 0; i < acceptSelectors.length; i++) {
+        var btn = document.querySelector(acceptSelectors[i]);
+        if (btn) { try { btn.click(); accepted = true; } catch(e) {} break; }
+    }
+    // Hide overlays that intercept clicks (after accept attempt)
+    document.querySelectorAll('.overlay, [data-target-popup]').forEach(
+        function(el) { el.style.pointerEvents = 'none'; el.style.display = 'none'; }
+    );
+    // Hide cookie/notification popups
+    document.querySelectorAll('[data-popup-cookies], .popup--notification').forEach(
+        function(el) { el.style.display = 'none'; }
+    );
+    // Hide loader spinners
+    ['#loader', '#loader-spinner', '.loader', '.loading-overlay'].forEach(function(sel) {
+        var el = document.querySelector(sel);
+        if (el) el.style.display = 'none';
+    });
+})();
+"""
+
+
+def _click_and_extract(browser, url, selectors, timeout):
+    """Load page, execute the full click chain, then extract data from the
+    expanded DOM. Returns a list of row dicts (one per expanded leaf element)."""
+    import time as _time
+    from urllib.parse import urlparse as _urlparse
+    ctx = browser.new_context()
+    try:
+        # Inject cached FlareSolverr cookies so same-domain URLs skip re-solving CF.
+        domain = _urlparse(url).netloc
+        cached = _FS_COOKIE_CACHE.get(domain)
+        if cached and (_time.time() - cached["ts"]) < _FS_COOKIE_CACHE_TTL:
+            try:
+                ctx.add_cookies(cached["cookies"])
+                if cached["ua"]:
+                    ctx.set_extra_http_headers({"User-Agent": cached["ua"]})
+            except Exception:
+                pass
+        page = ctx.new_page()
+        page.goto(url, timeout=30_000, wait_until="domcontentloaded")
+        _ensure_no_cf(page, url, ctx=ctx, timeout=timeout)
+
+        # Wait for page to settle, dismiss cookie popups / loaders
+        try:
+            page.wait_for_load_state("networkidle", timeout=8_000)
+        except Exception:
+            page.wait_for_timeout(1000)
+        try:
+            page.evaluate(_OVERLAY_DISMISS_JS)
+        except Exception:
+            pass
+        # Wait for any loader spinner triggered by accept click to disappear
+        try:
+            page.wait_for_selector("#loader", state="hidden", timeout=8_000)
+        except Exception:
+            pass
+        # Re-run to hide anything that re-appeared during accept-triggered load
+        try:
+            page.evaluate(_OVERLAY_DISMISS_JS)
+        except Exception:
+            pass
+
+        # Execute click selectors in topological order (parents before children)
+        for click_sel in _click_order(selectors):
+            click_css = click_sel["clickElementSelector"]
+            delay_ms = click_sel.get("delay", 0)
+            try:
+                elements = page.locator(click_css).all()
+            except Exception:
+                elements = []
+            for el in elements:
+                try:
+                    el.scroll_into_view_if_needed(timeout=1000)
+                    el.click(timeout=3000)
+                    if delay_ms:
+                        page.wait_for_timeout(delay_ms)
+                except Exception:
+                    # Force-click as fallback (bypasses intercepting-element check)
+                    try:
+                        el.click(force=True, timeout=1000)
+                        if delay_ms:
+                            page.wait_for_timeout(delay_ms)
+                    except Exception:
+                        pass
+            page.wait_for_timeout(500)
+
+        try:
+            page.wait_for_load_state("networkidle", timeout=5_000)
+        except Exception:
+            page.wait_for_timeout(500)
+
+        return _extract_clicked(page.content(), selectors)
+    finally:
+        ctx.close()
+
+
+def _browser_thread_fn(ready):
+    """Runs forever in its own thread; owns the entire browser session.
+    Tries camoufox first (better CF fingerprint), falls back to patchright."""
+    global _BW_QUEUE
+    q = queue.Queue()
+
+    def _run_loop(browser):
+        global _BW_QUEUE
+        _BW_QUEUE = q
+        ready.set()
+        while True:
+            item = q.get()
+            if item is None:
+                break
+            url, timeout, selectors, result = item
+            try:
+                if selectors is not None:
+                    result["rows"] = _click_and_extract(browser, url, selectors, timeout)
+                else:
+                    result["html"] = _solve_and_fetch(browser, url, timeout)
+            except Exception as e:
+                result["err"] = e
+            finally:
+                result["done"].set()
+
+    # When FlareSolverr is configured, its cf_clearance cookie is tied to Chrome's
+    # TLS fingerprint. Use patchright (Chromium) so the injected cookie is accepted.
+    # Only fall back to camoufox when FlareSolverr is not in use.
+    use_camoufox = _CAMOUFOX and not FLARESOLVERR_URL
+
+    if use_camoufox:
+        def _launch_camoufox():
+            try:
+                return _Camoufox(headless=True, i_know_what_im_doing=True)
+            except Exception:
+                import subprocess
+                subprocess.run(
+                    [sys.executable, "-m", "camoufox", "fetch"],
+                    check=True,
+                )
+                return _Camoufox(headless=True, i_know_what_im_doing=True)
+
+        try:
+            with _launch_camoufox() as browser:
+                _run_loop(browser)
+            return
+        except Exception:
+            _BW_QUEUE = None
+
+    if not _PATCHRIGHT:
+        ready.set()
+        return
+    try:
+        pw = _sync_playwright().start()
+        try:
+            browser = pw.chromium.launch(headless=True)
+        except Exception:
+            import subprocess
+            subprocess.run(
+                [sys.executable, "-m", "patchright", "install", "chromium"],
+                check=True,
+            )
+            browser = pw.chromium.launch(headless=True)
+        _run_loop(browser)
+        try:
+            browser.close()
+            pw.stop()
+        except Exception:
+            pass
+    except Exception:
+        ready.set()
+
+
+def _start_browser_thread():
+    global _BW_THREAD
+    with _BW_T_LOCK:
+        if _BW_THREAD is None or not _BW_THREAD.is_alive():
+            ready = threading.Event()
+            _BW_THREAD = threading.Thread(
+                target=_browser_thread_fn, args=(ready,), daemon=True,
+            )
+            _BW_THREAD.start()
+            ready.wait(timeout=120)
+
+
+def _fetch_flaresolverr(url, timeout):
+    """Fetch via a local FlareSolverr container. Returns HTML string."""
+    import urllib.request, json as _json
+    payload = _json.dumps({
+        "cmd": "request.get",
+        "url": url,
+        "maxTimeout": max(timeout, 30) * 1000,
+    }).encode()
+    req = urllib.request.Request(
+        FLARESOLVERR_URL,
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=max(timeout, 30) + 30) as resp:
+        data = _json.loads(resp.read())
+    if data.get("status") != "ok":
+        raise RuntimeError(f"FlareSolverr: {data.get('message', 'unknown error')}")
+    html = data["solution"]["response"]
+    if _is_cf_page(html):
+        raise RuntimeError("FlareSolverr: Cloudflare challenge not resolved")
+    return html
+
+
+def _fetch_flaresolverr_expanded(url, timeout):
+    """Fetch page via FlareSolverr session, then expand [data-toggle-maker] Block 0
+    AJAX content by calling /ajax/product/related-auto for each make in the same
+    session (which carries the Turnstile token from the page load).
+    Returns enriched HTML with Block 0 items injected alongside the pre-loaded
+    Block 1 content."""
+    import urllib.request as _ur, json as _js
+    from urllib.parse import urlparse as _up
+    from bs4 import BeautifulSoup as _BS
+
+    base = f"{_up(url).scheme}://{_up(url).netloc}"
+    _to = max(timeout, 60)
+
+    def _fs(payload):
+        raw = _js.dumps(payload).encode()
+        req = _ur.Request(
+            FLARESOLVERR_URL, data=raw,
+            headers={"Content-Type": "application/json"}, method="POST",
+        )
+        with _ur.urlopen(req, timeout=_to + 60) as r:
+            return _js.loads(r.read())
+
+    r = _fs({"cmd": "sessions.create"})
+    if r.get("status") != "ok":
+        raise RuntimeError("FlareSolverr: session create failed")
+    sid = r["session"]
+    try:
+        r2 = _fs({"cmd": "request.get", "url": url, "session": sid,
+                  "maxTimeout": _to * 1000})
+        if r2.get("status") != "ok":
+            raise RuntimeError("FlareSolverr: page load failed")
+        html = r2["solution"]["response"]
+        if _is_cf_page(html):
+            raise RuntimeError("FlareSolverr: CF not resolved in session")
+
+        soup = _BS(html, PARSER)
+        for make_el in soup.select("[data-toggle-maker]"):
+            maker_id  = make_el.get("data-maker-id")  or make_el.get("data-makerid")
+            article_id = make_el.get("data-article-id") or make_el.get("data-articleid")
+            mtype     = make_el.get("data-type") or "pkw"
+            if not maker_id or not article_id:
+                continue
+            ajax_url = (f"{base}/ajax/product/related-auto"
+                        f"?productId={article_id}&makerId={maker_id}&type={mtype}")
+            try:
+                r3 = _fs({"cmd": "request.get", "url": ajax_url, "session": sid,
+                           "maxTimeout": 30000})
+                if r3.get("status") == "ok":
+                    frag = _BS(r3["solution"]["response"], PARSER)
+                    ul = frag.find("ul")
+                    if ul:
+                        make_el.insert_after(ul)
+            except Exception:
+                pass
+        return str(soup)
+    finally:
+        try:
+            _fs({"cmd": "sessions.destroy", "session": sid})
+        except Exception:
+            pass
+
+
+def _browser_submit(url, timeout, selectors, should_stop, wait_secs):
+    """Internal: submit a job to the browser thread and return the result dict."""
+    if not _CAMOUFOX and not _PATCHRIGHT:
+        raise RuntimeError(
+            "No browser backend installed. Run one of:\n"
+            "  pip install camoufox[geoip] && python -m camoufox fetch\n"
+            "  pip install patchright && python -m patchright install chromium"
+        )
+    _start_browser_thread()
+    if _BW_QUEUE is None:
+        raise RuntimeError("Browser thread failed to start")
+    result = {"done": threading.Event()}
+    with _BW_SEM:
+        if should_stop and should_stop():
+            raise RuntimeError("stopped")
+        _BW_QUEUE.put((url, timeout, selectors, result))
+        result["done"].wait(timeout=wait_secs)
+    return result
+
+
+def _fetch_browser(url, timeout, should_stop=None):
+    """Submit url to the browser thread; block until rendered HTML is returned."""
+    result = _browser_submit(url, timeout, None, should_stop, 120)
+    if "err" in result:
+        raise result["err"]
+    if "html" not in result:
+        raise RuntimeError("Browser fetch timed out")
+    return result["html"]
+
+
+def _fetch_browser_rows(url, selectors, timeout, should_stop=None):
+    """Submit url+click-selectors to the browser thread; return extracted rows."""
+    result = _browser_submit(url, timeout, selectors, should_stop, 300)
+    if "err" in result:
+        raise result["err"]
+    if "rows" not in result:
+        raise RuntimeError("Browser click-fetch timed out")
+    return result["rows"]
 
 
 def http():
@@ -291,6 +859,7 @@ def fetch(url, retries, timeout, should_stop=None):
     """Return (html, None) on success, (None, reason) when the page is gone
     for good; raise RuntimeError after the retries are used up."""
     last = ""
+    cf_blocked = False
     for attempt in range(retries + 1):
         _pause(0, should_stop)
         try:
@@ -300,18 +869,33 @@ def fetch(url, retries, timeout, should_stop=None):
                     _COOL["step"] = 0
                 m = re.search(r"charset=([\w-]+)", r.headers.get("content-type", ""), re.I)
                 try:
-                    return r.data.decode(m.group(1) if m else "utf-8", errors="replace"), None
+                    html = r.data.decode(m.group(1) if m else "utf-8", errors="replace")
                 except LookupError:
-                    return r.data.decode("utf-8", errors="replace"), None
+                    html = r.data.decode("utf-8", errors="replace")
+                if not _is_cf_page(html):
+                    return html, None
+                cf_blocked = True
+                last = "Cloudflare challenge"
+                break   # retrying with urllib3 won't help
             if r.status in GONE:
                 return None, f"HTTP {r.status}"
             last = f"HTTP {r.status}"
+            if r.status == 403:
+                cf_blocked = True
+                break   # likely Cloudflare Turnstile; go straight to browser
             if r.status in THROTTLED:
                 _slow_down()
         except Exception as e:  # timeouts, connection resets, DNS...
             last = f"{type(e).__name__}: {e}"
         if attempt < retries:
             _pause(min(60, 3 * 2 ** attempt), should_stop)
+    if cf_blocked:
+        if FLARESOLVERR_URL:
+            try:
+                return _fetch_flaresolverr(url, timeout), None
+            except Exception:
+                pass
+        return _fetch_browser(url, timeout, should_stop), None
     raise RuntimeError(last)
 
 
@@ -363,11 +947,43 @@ def run_sitemap(path, args):
     lock = threading.Lock()
     failed, gone = [], []
 
+    use_clicks = _has_click_selectors(selectors)
+    # IDs of non-click selectors whose parent is a click selector (the "leaf" data fields)
+    _click_ids_set = {s["id"] for s in selectors if s["type"] == "SelectorElementClick"}
+    _leaf_ids = frozenset(
+        s["id"] for s in selectors
+        if s["type"] != "SelectorElementClick"
+        and any(p in _click_ids_set for p in s.get("parentSelectors", ["_root"]))
+    )
+
     def work(url):
         with GATE:  # shared by all sitemaps running in parallel
-            html, reason = fetch(url, args.retries, args.timeout)
+            if use_clicks:
+                # Fast path: when FlareSolverr is configured, skip the browser by
+                # fetching HTML directly.  If [data-toggle-maker] Block 0 elements are
+                # present, open a FlareSolverr session so the page load solves the
+                # Turnstile; then call each AJAX endpoint in the same session and inject
+                # the results before extracting — no browser needed at all.
+                static_ok = False
+                if FLARESOLVERR_URL and _leaf_ids:
+                    try:
+                        html = _fetch_flaresolverr(url, args.timeout)
+                        # Check whether AJAX expansion is needed (Block 0 makes present)
+                        if BeautifulSoup(html, PARSER).select("[data-toggle-maker]"):
+                            html = _fetch_flaresolverr_expanded(url, args.timeout)
+                        static_rows = _extract_clicked(html, selectors)
+                        if any(r.get(lid) for r in static_rows for lid in _leaf_ids):
+                            found, reason = static_rows, None
+                            static_ok = True
+                    except Exception:
+                        pass
+                if not static_ok:
+                    found = _fetch_browser_rows(url, selectors, args.timeout)
+                    reason = None
+            else:
+                html, reason = fetch(url, args.retries, args.timeout)
+                found = extract_rows(html, selectors) if html is not None else [{}]
             time.sleep(args.delay)
-        found = extract_rows(html, selectors) if html is not None else [{}]
         rows = [{**dict.fromkeys(fields, ""), **r, ORDER: f"{stamp}-{index[url]}", START: url} for r in found]
         return rows, reason
 
