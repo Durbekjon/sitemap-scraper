@@ -498,6 +498,17 @@ class MainWindow(QMainWindow):
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.refresh)
         self.timer.start(500)
+        # FlareSolverr watchdog: checked while scraping and right after a scrape ends
+        self._fs_result = None      # result of the last background check, not yet used
+        self._fs_checking = False
+        self._fs_last = 0.0
+        self._ended = set()         # scrapes that ended since the last check
+        self._fs_dialog = False     # a FlareSolverr dialog is open
+        self._fs_ignore = False     # user chose to go on without it (until next start)
+        self._was_running = set()
+        self.fs_timer = QTimer(self)
+        self.fs_timer.timeout.connect(self.watch_flaresolverr)
+        self.fs_timer.start(2_000)
 
     # ------------------------------------------------------------ helpers --
 
@@ -677,19 +688,76 @@ class MainWindow(QMainWindow):
             return False
         return True
 
-    def ensure_flaresolverr(self):
+    def watch_flaresolverr(self):
+        """Every 2 s: pick up the last background check; every 10 s (while a scrape
+        runs, or right after one ends) start a new one. If FlareSolverr went down,
+        pause those scrapes, offer to start it again, and resume them."""
+        running = {s["id"] for s in self.scrapes if self.runner.is_running(s)}
+        self._ended |= self._was_running - running
+        self._was_running = running
+        if self._fs_result is not None:            # a check finished
+            up, self._fs_result = self._fs_result, None
+            ended, self._ended = self._ended, set()
+            if not up:
+                self._after_fs_check(ended)
+            return
+        if self._fs_dialog or self._fs_checking:
+            return
+        if self._fs_ignore:
+            self._ended.clear()
+            return
+        if not running and not self._ended:
+            return
+        if time.time() - self._fs_last < 10 and not self._ended:
+            return
+        self._fs_last = time.time()
+        self._fs_checking = True
+        import threading
+        def check():
+            self._fs_result = engine.flaresolverr_running()
+            self._fs_checking = False
+        threading.Thread(target=check, daemon=True).start()
+
+    def _after_fs_check(self, just_ended):
+        if self._fs_dialog or self._fs_ignore:
+            return
+        # running scrapes, plus ones that just ended unfinished (their pages likely failed)
+        hit = [s for s in self.scrapes if self.runner.is_running(s)
+               or (s["id"] in just_ended and s["status"] == "incomplete")]
+        if not hit:
+            return
+        for s in hit:
+            self.runner.stop(s)
+        self._fs_dialog = True
+        try:
+            self._wait("Pausing…", lambda: not any(self.runner.is_running(s) for s in hit), 120)
+            ok = self.ensure_flaresolverr(
+                "FlareSolverr stopped while scraping, so the scrape was paused. "
+                "Without it, pages protected by Cloudflare will fail.\n\n"
+                "Start Docker and FlareSolverr again and resume?")
+        finally:
+            self._fs_dialog = False
+        if ok:
+            for s in hit:
+                self.runner.start(s)
+            self._was_running |= {s["id"] for s in hit}
+        self.refresh()
+
+    def ensure_flaresolverr(self, question=None):
         """FlareSolverr gets pages past Cloudflare. If it is not running, offer to
         start Docker and the FlareSolverr container. Returns True to go ahead."""
         if engine.flaresolverr_running():
+            self._fs_ignore = False
             return True
         ask = QMessageBox.question(
             self, APP_NAME,
-            "FlareSolverr is not running. Without it, pages protected by Cloudflare will fail.\n\n"
+            question or "FlareSolverr is not running. Without it, pages protected by Cloudflare will fail.\n\n"
             "Start Docker and FlareSolverr now?",
             QMessageBox.Yes | QMessageBox.No | QMessageBox.Cancel, QMessageBox.Yes)
         if ask == QMessageBox.Cancel:
             return False
         if ask == QMessageBox.No:
+            self._fs_ignore = True   # don't ask again until the next start
             return True
         if not engine.docker_installed() and not self.install_docker():
             return False
@@ -706,6 +774,7 @@ class MainWindow(QMainWindow):
         ok = self._wait("Starting FlareSolverr… (the first time it downloads it, this can take a few minutes)",
                         lambda: result.get("ok") is False or engine.flaresolverr_running(), 900, work)
         if ok and result.get("ok") is not False and engine.flaresolverr_running():
+            self._fs_ignore = False
             return True
         QMessageBox.warning(self, APP_NAME, "FlareSolverr could not be started.\n\n" + result.get("msg", "It did not respond in time."))
         return False

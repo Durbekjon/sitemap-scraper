@@ -18,7 +18,7 @@ jobs:
       - name: Install libraries
         run: python -m pip install -r requirements.txt
       - name: Build the app
-        run: python -m PyInstaller --noconfirm --windowed --name "$env:APP" --icon assets\icon.ico --add-data "assets/icon.png:assets" app.py
+        run: python -m PyInstaller --noconfirm --windowed --name "$env:APP" --icon assets\icon.ico --add-data "assets/icon.png:assets" --collect-all camoufox --collect-all browserforge --collect-all language_tags --collect-all patchright app.py
       - name: Check the built app starts
         run: |
           $env:DBS_DATA_DIR = "$env:RUNNER_TEMP\data"

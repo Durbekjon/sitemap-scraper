@@ -56,13 +56,13 @@ except ImportError:
 try:
     from patchright.sync_api import sync_playwright as _sync_playwright
     _PATCHRIGHT = True
-except ImportError:
+except Exception:  # missing, or broken in a packaged build
     _PATCHRIGHT = False
 
 try:
     from camoufox.sync_api import Camoufox as _Camoufox
     _CAMOUFOX = True
-except ImportError:
+except Exception:  # missing, or broken in a packaged build
     _CAMOUFOX = False
 
 FLARESOLVERR_URL = "http://localhost:8191/v1"   # set to "" to disable
