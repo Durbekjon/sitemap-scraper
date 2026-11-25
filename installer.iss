@@ -22,6 +22,9 @@ WizardStyle=modern
 UninstallDisplayName={#AppName}
 SetupIconFile=assets\icon.ico
 UninstallDisplayIcon={app}\{#AppName}.exe
+; close a running copy of the app so its files can be replaced
+CloseApplications=force
+RestartApplications=no
 
 [Tasks]
 Name: "desktopicon"; Description: "Create a desktop shortcut"; Flags: checkedonce
@@ -35,3 +38,27 @@ Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppName}.exe"; Tasks: deskt
 
 [Run]
 Filename: "{app}\{#AppName}.exe"; Description: "Open {#AppName}"; Flags: nowait postinstall skipifsilent
+
+[Code]
+// Restart Manager can miss the app's background processes, so also end any
+// running copy by name before files are copied (and before uninstalling).
+procedure KillRunningApp();
+var
+  Code: Integer;
+begin
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /T /IM "{#AppName}.exe"', '',
+       SW_HIDE, ewWaitUntilTerminated, Code);
+  Sleep(500);
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  KillRunningApp();
+  Result := '';
+end;
+
+function InitializeUninstall(): Boolean;
+begin
+  KillRunningApp();
+  Result := True;
+end;
