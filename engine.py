@@ -22,7 +22,7 @@ from scrape_sitemaps import (
     ORDER, START, BeautifulSoup, PARSER, FLARESOLVERR_URL,
     columns_for, done_urls, extract_rows, fetch, load_sitemap,
     _has_click_selectors, _extract_clicked,
-    _fetch_flaresolverr, _fetch_flaresolverr_expanded,
+    fetch_clicked_static,
 )
 
 APP_NAME = "Sitemap Scraper By Durbek & Bek"  # fixed; there is no setting that changes it
@@ -420,18 +420,8 @@ class Runner:
                 if stop.is_set():
                     raise _Stopped()
                 if use_clicks:
-                    static_ok = False
-                    if FLARESOLVERR_URL and _leaf_ids:
-                        try:
-                            html = _fetch_flaresolverr(url, TIMEOUT)
-                            if BeautifulSoup(html, PARSER).select("[data-toggle-maker]"):
-                                html = _fetch_flaresolverr_expanded(url, TIMEOUT)
-                            static_rows = _extract_clicked(html, selectors)
-                            if any(r.get(lid) for r in static_rows for lid in _leaf_ids):
-                                found = static_rows
-                                static_ok = True
-                        except Exception:
-                            pass
+                    found = fetch_clicked_static(url, selectors, TIMEOUT)
+                    static_ok = found is not None
                     if not static_ok:
                         from scrape_sitemaps import _fetch_browser_rows
                         found = _fetch_browser_rows(url, selectors, TIMEOUT, stop.is_set)

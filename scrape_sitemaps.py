@@ -84,7 +84,9 @@ USER_AGENT = (
 SUPPORTED = {
     "SelectorText", "SelectorHTML", "SelectorElementAttribute",
     "SelectorLink", "SelectorImage", "SelectorTable", "SelectorElementClick",
+    "SelectorElement",
 }
+PARENT = ("_parent_", "_parent")   # "the element itself" (Web Scraper accepts both)
 GONE = {404, 410}  # page does not exist: record an empty row, don't retry
 ORDER, START = "web-scraper-order", "web-scraper-start-url"
 GATE = threading.Semaphore(48)  # replaced in main() from --workers
@@ -100,12 +102,13 @@ def load_sitemap(path):
     selectors = data.get("selectors") or []
     if not urls or not selectors:
         raise ValueError("no startUrl or no selectors")
-    click_ids = {s["id"] for s in selectors if s.get("type") == "SelectorElementClick"}
+    parent_ids = {s["id"] for s in selectors
+                  if s.get("type") in ("SelectorElementClick", "SelectorElement")}
     for s in selectors:
         if s.get("type") not in SUPPORTED:
             raise ValueError(f"selector {s.get('id')}: type {s.get('type')} is not supported")
         for p in s.get("parentSelectors", ["_root"]):
-            if p not in ("_root", "_parent_") and p not in click_ids:
+            if p not in ("_root",) + PARENT and p not in parent_ids:
                 raise ValueError(f"selector {s.get('id')}: nested selectors are not supported")
     # keep order, drop duplicate URLs
     urls = list(dict.fromkeys(u.strip() for u in urls if u and u.strip()))
@@ -119,7 +122,7 @@ def table_columns(sel):
 def columns_for(selectors):
     cols = []
     for s in selectors:
-        if s["type"] == "SelectorElementClick":
+        if s["type"] in ("SelectorElementClick", "SelectorElement"):
             continue
         if s["type"] == "SelectorTable":
             cols.extend(table_columns(s))
@@ -242,9 +245,82 @@ def _table_rows(doc, sel):
     return out
 
 
+def _has_elements(selectors):
+    return any(s["type"] == "SelectorElement" for s in selectors)
+
+
+def extract_tree(html, selectors):
+    """Rows for a sitemap with SelectorElement selectors, as Web Scraper does it:
+    each element found gives its own row, filled by the selectors under it.
+    Click selectors are steps, not data: what is under them is read in their
+    parent's place (the clicks were already done in the browser).
+    At one level, single values are repeated on every row, and 'multiple'
+    selectors are lined up with the element rows by position (the 1st title goes
+    with the 1st product); with no element selector there, they are joined."""
+    soup = BeautifulSoup(html, PARSER)
+    kids = {}
+    for sel in selectors:
+        for p in sel.get("parentSelectors", ["_root"]):
+            kids.setdefault(p, []).append(sel)
+
+    def level(parent_id):
+        """Data and element selectors that belong to parent_id, looking through clicks."""
+        out = []
+        for sel in kids.get(parent_id, []):
+            if sel["type"] == "SelectorElementClick":
+                out.extend(level(sel["id"]))
+            else:
+                out.append(sel)
+        return out
+
+    def find(ctx, sel):
+        css = sel["selector"].strip()
+        found = [ctx] if css in PARENT else ctx.select(css)
+        return found if is_multiple(sel) else found[:1]
+
+    def rows_in(ctx, parent_id):
+        sels = level(parent_id)
+        shared, lists, element_rows = {}, {}, []
+        for sel in sels:
+            if sel["type"] == "SelectorElement":
+                for el in find(ctx, sel):
+                    element_rows.extend(rows_in(el, sel["id"]))
+            elif sel["type"] == "SelectorTable":
+                continue  # not combined with element selectors
+            else:
+                found = find(ctx, sel)
+                key = sel["id"] + ("-src" if sel["type"] == "SelectorImage" else "")
+                vals = [value_of(e, sel) for e in found]
+                hrefs = [e.get("href", "") for e in found] if sel["type"] == "SelectorLink" else None
+                if is_multiple(sel) and any(s["type"] == "SelectorElement" for s in sels):
+                    lists[key] = vals
+                    if hrefs is not None:
+                        lists[sel["id"] + "-href"] = hrefs
+                else:
+                    shared[key] = "\n".join(vals)
+                    if hrefs is not None:
+                        shared[sel["id"] + "-href"] = "\n".join(hrefs)
+        n = max([len(element_rows)] + [len(v) for v in lists.values()])
+        if n == 0:
+            return [shared]
+        rows = []
+        for i in range(n):
+            row = dict(shared)
+            for key, vals in lists.items():
+                row[key] = vals[i] if i < len(vals) else ""
+            if i < len(element_rows):
+                row.update(element_rows[i])
+            rows.append(row)
+        return rows
+
+    return rows_in(soup, "_root")
+
+
 def extract_rows(html, selectors):
     """All output rows for one page. A page gives one row, unless it has a
     table selector: then one row per table row, with the other columns repeated."""
+    if _has_elements(selectors):
+        return extract_tree(html, selectors)
     tables = [s for s in selectors if s["type"] == "SelectorTable"]
     rows = [extract(html, [s for s in selectors if s["type"] != "SelectorTable"])]
     if tables:
@@ -292,6 +368,8 @@ def _extract_clicked(html, selectors):
     """Extract data from a fully click-expanded page.
     Root selectors produce one shared value per URL; click-chain leaf selectors
     produce one row per matched element (all expansions visible at once)."""
+    if _has_elements(selectors):
+        return extract_tree(html, selectors)
     click_ids = {s["id"] for s in selectors if s["type"] == "SelectorElementClick"}
     root_sels = [s for s in selectors
                  if s["type"] != "SelectorElementClick"
@@ -588,6 +666,11 @@ def _click_and_extract(browser, url, selectors, timeout):
                 elements = []
             for el in elements:
                 try:
+                    if not el.is_visible():   # hidden buttons are not clicked (as in Web Scraper)
+                        continue
+                except Exception:
+                    pass
+                try:
                     el.scroll_into_view_if_needed(timeout=1000)
                     el.click(timeout=3000)
                     if delay_ms:
@@ -721,7 +804,21 @@ def _fetch_flaresolverr(url, timeout):
     return html
 
 
-def _fetch_flaresolverr_expanded(url, timeout):
+class _SessionRefused(Exception):
+    pass
+
+
+def _fetch_flaresolverr_expanded(url, timeout, tries=3):
+    """_expand_once, with a fresh FlareSolverr session if the site refuses one."""
+    for i in range(tries):
+        try:
+            return _expand_once(url, timeout)
+        except _SessionRefused:
+            if i == tries - 1:
+                raise RuntimeError("FlareSolverr: the site refused the AJAX requests")
+
+
+def _expand_once(url, timeout):
     """Fetch page via FlareSolverr session, then expand [data-toggle-maker] Block 0
     AJAX content by calling /ajax/product/related-auto for each make in the same
     session (which carries the Turnstile token from the page load).
@@ -775,12 +872,88 @@ def _fetch_flaresolverr_expanded(url, timeout):
                         make_el.insert_after(ul)
             except Exception:
                 pass
+        # "Show OEM numbers" accordions: the site loads the list from /ajax/similar-oem
+        def oem_html(article_id):
+            """The list's HTML ("" if the product has none), or None if refused."""
+            try:
+                r4 = _fs({"cmd": "request.get", "session": sid, "maxTimeout": 30000,
+                          "url": f"{base}/ajax/similar-oem?articleId={article_id}"})
+                body = _BS(r4["solution"]["response"], PARSER)
+                pre = body.find("pre")
+                data = _js.loads(pre.get_text() if pre else body.get_text())
+            except Exception:
+                return None
+            return data["html"] or "" if "html" in data else None
+
+        for n, oem_el in enumerate(soup.select("[data-show-similar-oem-ajax]")):
+            article_id = oem_el.get("data-article-id")
+            if not article_id:
+                continue
+            got = oem_html(article_id)
+            if got is None and n == 0:
+                # the first call was refused: this session is not verified, a new one is quicker
+                raise _SessionRefused()
+            for attempt in range(2):
+                if got is not None:
+                    break
+                time.sleep(1 + attempt)
+                got = oem_html(article_id)
+            if got:
+                frag = _BS(got, PARSER)
+                oem_el.append(frag.find("ul") or frag)
         return str(soup)
     finally:
         try:
             _fs({"cmd": "sessions.destroy", "session": sid})
         except Exception:
             pass
+
+
+def _needs_ajax_expansion(soup, selectors):
+    """True if the page has content the click selectors would load by AJAX
+    (fitment makes, or OEM numbers that a click selector opens)."""
+    if soup.select("[data-toggle-maker]"):
+        return True
+    oem = soup.select("[data-show-similar-oem-ajax]")
+    if not oem:
+        return False
+    for sel in selectors:
+        if sel["type"] != "SelectorElementClick":
+            continue
+        try:
+            hits = soup.select(sel.get("clickElementSelector", ""))
+        except Exception:
+            continue
+        if any(h.has_attr("data-show-similar-oem-ajax") or h.find_parent(attrs={"data-show-similar-oem-ajax": True})
+               for h in hits):
+            return True
+    return False
+
+
+def fetch_clicked_static(url, selectors, timeout):
+    """Rows for a sitemap with click selectors, without a browser: the page comes
+    from FlareSolverr and what the clicks would load (fitment, OEM numbers) is
+    fetched in the same FlareSolverr session. Returns None if this does not work
+    for this page or sitemap, so the caller uses the browser instead."""
+    if not FLARESOLVERR_URL:
+        return None
+    click_ids = {s["id"] for s in selectors if s["type"] == "SelectorElementClick"}
+    leaf_ids = {s["id"] for s in selectors if s["type"] != "SelectorElementClick"
+                and any(p in click_ids for p in s.get("parentSelectors", ["_root"]))}
+    if not leaf_ids and not _has_elements(selectors):
+        return None
+    try:
+        html = _fetch_flaresolverr(url, timeout)
+        if _needs_ajax_expansion(BeautifulSoup(html, PARSER), selectors):
+            html = _fetch_flaresolverr_expanded(url, timeout)
+        rows = _extract_clicked(html, selectors)
+    except Exception:
+        return None
+    if leaf_ids:
+        ok = any(r.get(lid) for r in rows for lid in leaf_ids)
+    else:
+        ok = any(v for r in rows for v in r.values())
+    return rows if ok else None
 
 
 def _browser_submit(url, timeout, selectors, should_stop, wait_secs):
@@ -964,19 +1137,10 @@ def run_sitemap(path, args):
                 # present, open a FlareSolverr session so the page load solves the
                 # Turnstile; then call each AJAX endpoint in the same session and inject
                 # the results before extracting — no browser needed at all.
-                static_ok = False
-                if FLARESOLVERR_URL and _leaf_ids:
-                    try:
-                        html = _fetch_flaresolverr(url, args.timeout)
-                        # Check whether AJAX expansion is needed (Block 0 makes present)
-                        if BeautifulSoup(html, PARSER).select("[data-toggle-maker]"):
-                            html = _fetch_flaresolverr_expanded(url, args.timeout)
-                        static_rows = _extract_clicked(html, selectors)
-                        if any(r.get(lid) for r in static_rows for lid in _leaf_ids):
-                            found, reason = static_rows, None
-                            static_ok = True
-                    except Exception:
-                        pass
+                static = fetch_clicked_static(url, selectors, args.timeout)
+                static_ok = static is not None
+                if static_ok:
+                    found, reason = static, None
                 if not static_ok:
                     found = _fetch_browser_rows(url, selectors, args.timeout)
                     reason = None
