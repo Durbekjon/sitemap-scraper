@@ -930,6 +930,9 @@ def _needs_ajax_expansion(soup, selectors):
     return False
 
 
+_LAST_STATIC_ERROR = {}
+
+
 def fetch_clicked_static(url, selectors, timeout):
     """Rows for a sitemap with click selectors, without a browser: the page comes
     from FlareSolverr and what the clicks would load (fitment, OEM numbers) is
@@ -947,7 +950,8 @@ def fetch_clicked_static(url, selectors, timeout):
         if _needs_ajax_expansion(BeautifulSoup(html, PARSER), selectors):
             html = _fetch_flaresolverr_expanded(url, timeout)
         rows = _extract_clicked(html, selectors)
-    except Exception:
+    except Exception as e:
+        _LAST_STATIC_ERROR[url] = f"{type(e).__name__}: {e}"[:300]
         return None
     if leaf_ids:
         ok = any(r.get(lid) for r in rows for lid in leaf_ids)

@@ -423,8 +423,12 @@ class Runner:
                     found = fetch_clicked_static(url, selectors, TIMEOUT)
                     static_ok = found is not None
                     if not static_ok:
-                        from scrape_sitemaps import _fetch_browser_rows
-                        found = _fetch_browser_rows(url, selectors, TIMEOUT, stop.is_set)
+                        from scrape_sitemaps import _fetch_browser_rows, _LAST_STATIC_ERROR
+                        try:
+                            found = _fetch_browser_rows(url, selectors, TIMEOUT, stop.is_set)
+                        except Exception as e:
+                            why = _LAST_STATIC_ERROR.pop(url, "")
+                            raise RuntimeError(f"{e}" + (f" (FlareSolverr: {why})" if why else "")) from e
                 else:
                     try:
                         html, _reason = fetch(url, RETRIES, TIMEOUT, stop.is_set)
@@ -450,8 +454,9 @@ class Runner:
                         rows = fut.result()
                     except _Stopped:
                         continue
-                    except Exception:
+                    except Exception as e:
                         sm["failed"] += 1
+                        sm["last_error"] = f"{type(e).__name__}: {e}"[:500]   # why the last page failed
                         continue
                     w.writerows(rows)
                     f.flush()
