@@ -141,15 +141,21 @@ def _docker(*args, timeout=20):
 
 
 def flaresolverr_running():
-    """True if FlareSolverr answers (or is turned off in the scraper)."""
+    """True if FlareSolverr is listening (or is turned off in the scraper).
+    Only the port is checked: while it is busy scraping, FlareSolverr can take
+    many seconds to answer a request, but its port still opens at once."""
     if not FLARESOLVERR_URL:
         return True
-    base = FLARESOLVERR_URL.rsplit("/v1", 1)[0] + "/"
-    try:
-        with urllib.request.urlopen(base, timeout=3) as r:
-            return r.status == 200
-    except Exception:
-        return False
+    import socket
+    from urllib.parse import urlparse
+    u = urlparse(FLARESOLVERR_URL)
+    for _ in range(2):
+        try:
+            with socket.create_connection((u.hostname, u.port or 80), timeout=3):
+                return True
+        except OSError:
+            time.sleep(1)
+    return False
 
 
 def docker_installed():

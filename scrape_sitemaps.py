@@ -65,7 +65,10 @@ try:
 except Exception:  # missing, or broken in a packaged build
     _CAMOUFOX = False
 
-FLARESOLVERR_URL = "http://localhost:8191/v1"   # set to "" to disable
+FLARESOLVERR_URL = "http://127.0.0.1:8191/v1"   # set to "" to disable
+# FlareSolverr opens a Chrome for every request; too many at once and they all
+# time out. Every FlareSolverr call waits for one of these slots.
+FS_SLOTS = threading.BoundedSemaphore(2)   # autodoc refuses OEM requests with 4 sessions at once
 
 # scraped cells (HTML tables) can be far longer than csv's default 128 KB limit
 csv.field_size_limit(2 ** 31 - 1)
@@ -464,7 +467,7 @@ def _is_cf_page(html):
     return any(m in html for m in _CF_MARKERS)
 
 
-def _flaresolverr_fetch(url, timeout):
+def __flaresolverr_fetch_unlocked(url, timeout):
     """Fetch a URL through FlareSolverr. Returns solution dict with 'response',
     'cookies', and 'userAgent' keys."""
     import urllib.request as _ur, json as _js
@@ -780,7 +783,7 @@ def _start_browser_thread():
             ready.wait(timeout=120)
 
 
-def _fetch_flaresolverr(url, timeout):
+def __fetch_flaresolverr_unlocked(url, timeout):
     """Fetch via a local FlareSolverr container. Returns HTML string."""
     import urllib.request, json as _json
     payload = _json.dumps({
@@ -804,11 +807,26 @@ def _fetch_flaresolverr(url, timeout):
     return html
 
 
+def _flaresolverr_fetch(url, timeout):
+    with FS_SLOTS:
+        return __flaresolverr_fetch_unlocked(url, timeout)
+
+
+def _fetch_flaresolverr(url, timeout):
+    with FS_SLOTS:
+        return __fetch_flaresolverr_unlocked(url, timeout)
+
+
+def _fetch_flaresolverr_expanded(url, timeout, tries=3):
+    with FS_SLOTS:
+        return __fetch_flaresolverr_expanded_unlocked(url, timeout, tries)
+
+
 class _SessionRefused(Exception):
     pass
 
 
-def _fetch_flaresolverr_expanded(url, timeout, tries=3):
+def __fetch_flaresolverr_expanded_unlocked(url, timeout, tries=3):
     """_expand_once, with a fresh FlareSolverr session if the site refuses one."""
     for i in range(tries):
         try:
@@ -898,6 +916,10 @@ def _expand_once(url, timeout):
                     break
                 time.sleep(1 + attempt)
                 got = oem_html(article_id)
+            if got is None:
+                # still refused: start over with a new session rather than save
+                # rows with OEM numbers missing
+                raise _SessionRefused()
             if got:
                 frag = _BS(got, PARSER)
                 oem_el.append(frag.find("ul") or frag)
@@ -945,14 +967,18 @@ def fetch_clicked_static(url, selectors, timeout):
                 and any(p in click_ids for p in s.get("parentSelectors", ["_root"]))}
     if not leaf_ids and not _has_elements(selectors):
         return None
-    try:
-        html = _fetch_flaresolverr(url, timeout)
-        if _needs_ajax_expansion(BeautifulSoup(html, PARSER), selectors):
-            html = _fetch_flaresolverr_expanded(url, timeout)
-        rows = _extract_clicked(html, selectors)
-    except Exception as e:
-        _LAST_STATIC_ERROR[url] = f"{type(e).__name__}: {e}"[:300]
-        return None
+    for attempt in range(2):   # FlareSolverr sometimes fails a page (HTTP 500): one more try
+        try:
+            html = _fetch_flaresolverr(url, timeout)
+            if _needs_ajax_expansion(BeautifulSoup(html, PARSER), selectors):
+                html = _fetch_flaresolverr_expanded(url, timeout)
+            rows = _extract_clicked(html, selectors)
+            break
+        except Exception as e:
+            _LAST_STATIC_ERROR[url] = f"{type(e).__name__}: {e}"[:300]
+            if attempt:
+                return None
+            time.sleep(3)
     if leaf_ids:
         ok = any(r.get(lid) for r in rows for lid in leaf_ids)
     else:

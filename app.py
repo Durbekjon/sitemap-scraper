@@ -502,6 +502,7 @@ class MainWindow(QMainWindow):
         self._fs_result = None      # result of the last background check, not yet used
         self._fs_checking = False
         self._fs_last = 0.0
+        self._fs_down = 0           # failed checks in a row
         self._ended = set()         # scrapes that ended since the last check
         self._fs_dialog = False     # a FlareSolverr dialog is open
         self._fs_ignore = False     # user chose to go on without it (until next start)
@@ -579,11 +580,19 @@ class MainWindow(QMainWindow):
             self.detail_sub.setText(
                 f"{done:,} of {total:,} URLs  ·  {pct}"
                 + (f"  ·  {failed:,} failed" if failed else "") + self.speed_text(s, done, total))
+            errs = [sm["last_error"] for sm in s["sitemaps"] if sm["failed"] and sm.get("last_error")]
+            self.detail_sub.setToolTip(("Last error: " + errs[-1]) if errs else "")
+            if errs and not self.runner.is_running(s):
+                short = errs[-1].splitlines()[0]
+                self.detail_sub.setText(self.detail_sub.text() + "  ·  last error: "
+                                        + (short[:110] + "…" if len(short) > 110 else short))
             self.detail_title.setToolTip(f"Sitemaps came from: {s['source']}")
             for r, sm in enumerate(s["sitemaps"]):
                 set_cell(self.detail, r, 0, sm["id"])
                 set_cell(self.detail, r, 1, f"{sm['total']:,}")
                 set_cell(self.detail, r, 2, f"{sm['failed']:,}" if sm["failed"] else "–")
+                if sm["failed"] and sm.get("last_error"):
+                    self.detail.item(r, 2).setToolTip("Last error:\n" + sm["last_error"])
                 cell_widget(self.detail, r, 3, ProgressCell).set(sm["done"], sm["total"])
                 cell_widget(self.detail, r, 4, Pill).set(sm["status"], sm.get("error", ""))
 
@@ -697,9 +706,13 @@ class MainWindow(QMainWindow):
         self._was_running = running
         if self._fs_result is not None:            # a check finished
             up, self._fs_result = self._fs_result, None
-            ended, self._ended = self._ended, set()
-            if not up:
+            self._fs_down = 0 if up else self._fs_down + 1
+            if self._fs_down >= 2:          # two checks in a row, ~10 s apart
+                self._fs_down = 0
+                ended, self._ended = self._ended, set()
                 self._after_fs_check(ended)
+            elif up:
+                self._ended.clear()
             return
         if self._fs_dialog or self._fs_checking:
             return
@@ -708,7 +721,7 @@ class MainWindow(QMainWindow):
             return
         if not running and not self._ended:
             return
-        if time.time() - self._fs_last < 10 and not self._ended:
+        if time.time() - self._fs_last < 10 and not (self._ended and self._fs_down):
             return
         self._fs_last = time.time()
         self._fs_checking = True
@@ -900,6 +913,11 @@ def main():
         sys.exit(selfcheck())
     app = QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
+    from PySide6.QtCore import QLockFile
+    lock = QLockFile(str(engine.data_dir() / "app.lock"))
+    if not lock.tryLock(100):
+        QMessageBox.information(None, APP_NAME, f"{APP_NAME} is already open.")
+        os._exit(0)
     app.setStyle("Fusion")
     apply_theme(app)
     app.setWindowIcon(QIcon(str(resource(LOGO))))
