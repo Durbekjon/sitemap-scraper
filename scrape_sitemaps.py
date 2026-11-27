@@ -817,26 +817,27 @@ def _fetch_flaresolverr(url, timeout):
         return __fetch_flaresolverr_unlocked(url, timeout)
 
 
-def _fetch_flaresolverr_expanded(url, timeout, tries=3):
+def _fetch_flaresolverr_expanded(url, timeout, tries=3, selectors=None):
+    """selectors given: load the AJAX content only if they would click it open."""
     with FS_SLOTS:
-        return __fetch_flaresolverr_expanded_unlocked(url, timeout, tries)
+        return __fetch_flaresolverr_expanded_unlocked(url, timeout, tries, selectors)
 
 
 class _SessionRefused(Exception):
     pass
 
 
-def __fetch_flaresolverr_expanded_unlocked(url, timeout, tries=3):
+def __fetch_flaresolverr_expanded_unlocked(url, timeout, tries=3, selectors=None):
     """_expand_once, with a fresh FlareSolverr session if the site refuses one."""
     for i in range(tries):
         try:
-            return _expand_once(url, timeout)
+            return _expand_once(url, timeout, selectors)
         except _SessionRefused:
             if i == tries - 1:
                 raise RuntimeError("FlareSolverr: the site refused the AJAX requests")
 
 
-def _expand_once(url, timeout):
+def _expand_once(url, timeout, selectors=None):
     """Fetch page via FlareSolverr session, then expand [data-toggle-maker] Block 0
     AJAX content by calling /ajax/product/related-auto for each make in the same
     session (which carries the Turnstile token from the page load).
@@ -872,6 +873,8 @@ def _expand_once(url, timeout):
             raise RuntimeError("FlareSolverr: CF not resolved in session")
 
         soup = _BS(html, PARSER)
+        if selectors is not None and not _needs_ajax_expansion(soup, selectors):
+            return html   # nothing to load: the page as it is
         for make_el in soup.select("[data-toggle-maker]"):
             maker_id  = make_el.get("data-maker-id")  or make_el.get("data-makerid")
             article_id = make_el.get("data-article-id") or make_el.get("data-articleid")
@@ -969,9 +972,8 @@ def fetch_clicked_static(url, selectors, timeout):
         return None
     for attempt in range(2):   # FlareSolverr sometimes fails a page (HTTP 500): one more try
         try:
-            html = _fetch_flaresolverr(url, timeout)
-            if _needs_ajax_expansion(BeautifulSoup(html, PARSER), selectors):
-                html = _fetch_flaresolverr_expanded(url, timeout)
+            # one page load: in a session, with the AJAX content added if needed
+            html = _fetch_flaresolverr_expanded(url, timeout, selectors=selectors)
             rows = _extract_clicked(html, selectors)
             break
         except Exception as e:
