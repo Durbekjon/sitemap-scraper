@@ -68,6 +68,47 @@ except Exception:  # missing, or broken in a packaged build
 FLARESOLVERR_URL = "http://127.0.0.1:8191/v1"   # set to "" to disable
 # FlareSolverr opens a Chrome for every request; too many at once and they all
 # time out. Every FlareSolverr call waits for one of these slots.
+PROXY = ""   # e.g. socks5://127.0.0.1:40000 (Cloudflare WARP): FlareSolverr and the browser go through it
+
+
+def _with_proxy(payload):
+    """A FlareSolverr command with the proxy added (for sessions.create; requests
+    in a session use the session's proxy)."""
+    if PROXY:
+        payload["proxy"] = {"url": PROXY}
+    return payload
+
+
+def _fs_post(payload, timeout):
+    import urllib.request, json as _json
+    req = urllib.request.Request(
+        FLARESOLVERR_URL, data=_json.dumps(payload).encode(),
+        headers={"Content-Type": "application/json"}, method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return _json.loads(resp.read())
+
+
+def _fs_get(url, timeout):
+    """One page through FlareSolverr; FlareSolverr's reply. With a proxy the page
+    is loaded in a short session: FlareSolverr ignores the proxy of a one-off
+    request and would connect directly."""
+    wait = max(timeout, 30)
+    get = {"cmd": "request.get", "url": url, "maxTimeout": wait * 1000}
+    if not PROXY:
+        return _fs_post(get, wait + 30)
+    created = _fs_post(_with_proxy({"cmd": "sessions.create"}), 60)
+    if created.get("status") != "ok":
+        return created
+    try:
+        return _fs_post({**get, "session": created["session"]}, wait + 30)
+    finally:
+        try:
+            _fs_post({"cmd": "sessions.destroy", "session": created["session"]}, 60)
+        except Exception:
+            pass
+
+
 FS_SLOTS = threading.BoundedSemaphore(2)   # autodoc refuses OEM requests with 4 sessions at once
 
 # scraped cells (HTML tables) can be far longer than csv's default 128 KB limit
@@ -475,20 +516,7 @@ def _is_cf_page(html):
 def __flaresolverr_fetch_unlocked(url, timeout):
     """Fetch a URL through FlareSolverr. Returns solution dict with 'response',
     'cookies', and 'userAgent' keys."""
-    import urllib.request as _ur, json as _js
-    payload = _js.dumps({
-        "cmd": "request.get",
-        "url": url,
-        "maxTimeout": max(timeout, 30) * 1000,
-    }).encode()
-    req = _ur.Request(
-        FLARESOLVERR_URL,
-        data=payload,
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    with _ur.urlopen(req, timeout=max(timeout, 30) + 30) as resp:
-        data = _js.loads(resp.read())
+    data = _fs_get(url, timeout)
     if data.get("status") != "ok":
         raise RuntimeError(data.get("message", "FlareSolverr error"))
     return data["solution"]
@@ -703,6 +731,11 @@ def _click_and_extract(browser, url, selectors, timeout):
         ctx.close()
 
 
+def _browser_proxy():
+    """Playwright launch option for PROXY (Cloudflare's pass is tied to the IP)."""
+    return {"proxy": {"server": PROXY}} if PROXY else {}
+
+
 def _install_patchright_chromium():
     """Download patchright's Chromium. Runs patchright's own driver directly:
     in the packaged app sys.executable is the app, and running it with
@@ -772,10 +805,10 @@ def _browser_thread_fn(ready):
     try:
         pw = _sync_playwright().start()
         try:
-            browser = pw.chromium.launch(headless=True)
+            browser = pw.chromium.launch(headless=True, **_browser_proxy())
         except Exception:
             _install_patchright_chromium()
-            browser = pw.chromium.launch(headless=True)
+            browser = pw.chromium.launch(headless=True, **_browser_proxy())
         _run_loop(browser)
         try:
             browser.close()
@@ -800,20 +833,7 @@ def _start_browser_thread():
 
 def __fetch_flaresolverr_unlocked(url, timeout):
     """Fetch via a local FlareSolverr container. Returns HTML string."""
-    import urllib.request, json as _json
-    payload = _json.dumps({
-        "cmd": "request.get",
-        "url": url,
-        "maxTimeout": max(timeout, 30) * 1000,
-    }).encode()
-    req = urllib.request.Request(
-        FLARESOLVERR_URL,
-        data=payload,
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=max(timeout, 30) + 30) as resp:
-        data = _json.loads(resp.read())
+    data = _fs_get(url, timeout)
     if data.get("status") != "ok":
         raise RuntimeError(f"FlareSolverr: {data.get('message', 'unknown error')}")
     html = data["solution"]["response"]
@@ -874,7 +894,7 @@ def _expand_once(url, timeout, selectors=None):
         with _ur.urlopen(req, timeout=_to + 60) as r:
             return _js.loads(r.read())
 
-    r = _fs({"cmd": "sessions.create"})
+    r = _fs(_with_proxy({"cmd": "sessions.create"}))
     if r.get("status") != "ok":
         raise RuntimeError("FlareSolverr: session create failed")
     sid = r["session"]

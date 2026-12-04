@@ -53,6 +53,36 @@ def data_dir():
     return base
 
 
+def _settings_path():
+    return data_dir() / "settings.json"
+
+
+def load_settings():
+    try:
+        return json.loads(_settings_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def get_proxy():
+    return load_settings().get("proxy", "")
+
+
+def set_proxy(proxy):
+    """Save the proxy (e.g. socks5://127.0.0.1:40000; "" for none) and use it now."""
+    import scrape_sitemaps
+    proxy = (proxy or "").strip()
+    settings = load_settings()
+    settings["proxy"] = proxy
+    _settings_path().write_text(json.dumps(settings, indent=2), encoding="utf-8")
+    scrape_sitemaps.PROXY = proxy
+
+
+def apply_settings():
+    import scrape_sitemaps
+    scrape_sitemaps.PROXY = get_proxy()
+
+
 def scan_folder(folder):
     """Validate every .txt/.json file in a folder (see scan_files)."""
     return scan_files(Path(folder).iterdir())

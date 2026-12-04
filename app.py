@@ -406,6 +406,10 @@ class MainWindow(QMainWindow):
         self.new_btn = button("＋  New scrape", "primary")
         self.new_btn.setMinimumHeight(36)
         self.new_btn.clicked.connect(self.new_scrape)
+        self.proxy_btn = button("Proxy")
+        self.proxy_btn.setMinimumHeight(36)
+        self.proxy_btn.clicked.connect(self.edit_proxy)
+        self._show_proxy()
         logo = QLabel()
         pm = QPixmap(str(resource(LOGO)))
         if not pm.isNull():
@@ -419,6 +423,7 @@ class MainWindow(QMainWindow):
             top.addWidget(logo)
         top.addLayout(names)
         top.addStretch()
+        top.addWidget(self.proxy_btn, 0, Qt.AlignVCenter)
         top.addWidget(self.new_btn, 0, Qt.AlignVCenter)
 
         # list of scrapes
@@ -608,6 +613,29 @@ class MainWindow(QMainWindow):
         self.del_btn.setEnabled(bool(s) and not running)
 
     # ------------------------------------------------------------ actions --
+
+    def _show_proxy(self):
+        proxy = engine.get_proxy()
+        self.proxy_btn.setText("Proxy: on" if proxy else "Proxy")
+        self.proxy_btn.setToolTip(proxy or "No proxy: requests go out from this computer's own IP address")
+
+    def edit_proxy(self):
+        from PySide6.QtWidgets import QInputDialog
+        text, ok = QInputDialog.getText(
+            self, "Proxy",
+            "Send FlareSolverr and the browser through a proxy (leave empty for none).\n"
+            "Cloudflare WARP in proxy mode: socks5://127.0.0.1:40000\n"
+            "Other proxies: http://user:password@host:port\n\n"
+            "Pages already loading finish without it; the browser picks it up after a restart.",
+            text=engine.get_proxy())
+        if not ok:
+            return
+        text = text.strip()
+        if text and "://" not in text:
+            QMessageBox.warning(self, "Proxy", "Start the address with socks5:// or http://")
+            return
+        engine.set_proxy(text)
+        self._show_proxy()
 
     def new_scrape(self):
         files, _ = QFileDialog.getOpenFileNames(
@@ -849,6 +877,7 @@ class MainWindow(QMainWindow):
 
 def selftest(folder):
     """Headless check used after packaging: scrape a folder, print a summary."""
+    engine.apply_settings()
     store = engine.Store()
     runner = engine.Runner(store)
     valid, invalid = engine.scan_folder(folder)
@@ -917,6 +946,7 @@ def main():
     if len(sys.argv) == 2 and sys.argv[1] == "--selfcheck":
         sys.exit(selfcheck())
     app = QApplication(sys.argv)
+    engine.apply_settings()
     app.setApplicationName(APP_NAME)
     from PySide6.QtCore import QLockFile
     lock = QLockFile(str(engine.data_dir() / "app.lock"))
