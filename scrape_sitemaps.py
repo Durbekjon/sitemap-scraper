@@ -283,13 +283,13 @@ def extract_tree(html, selectors):
 
     def rows_in(ctx, parent_id):
         sels = level(parent_id)
-        shared, lists, element_rows = {}, {}, []
+        shared, lists, element_rows, tables = {}, {}, [], []
         for sel in sels:
             if sel["type"] == "SelectorElement":
                 for el in find(ctx, sel):
                     element_rows.extend(rows_in(el, sel["id"]))
             elif sel["type"] == "SelectorTable":
-                continue  # not combined with element selectors
+                tables.append(sel)
             else:
                 found = find(ctx, sel)
                 key = sel["id"] + ("-src" if sel["type"] == "SelectorImage" else "")
@@ -304,9 +304,7 @@ def extract_tree(html, selectors):
                     if hrefs is not None:
                         shared[sel["id"] + "-href"] = "\n".join(hrefs)
         n = max([len(element_rows)] + [len(v) for v in lists.values()])
-        if n == 0:
-            return [shared]
-        rows = []
+        rows = [] if n else [shared]
         for i in range(n):
             row = dict(shared)
             for key, vals in lists.items():
@@ -314,6 +312,13 @@ def extract_tree(html, selectors):
             if i < len(element_rows):
                 row.update(element_rows[i])
             rows.append(row)
+        if tables:   # as in extract_rows: one row per table row, the rest repeated
+            if not FAST:
+                raise RuntimeError("table selectors need the lxml and cssselect libraries")
+            doc = lxml.html.document_fromstring(str(ctx))
+            for sel in tables:
+                found = _table_rows(doc, sel) or [dict.fromkeys(table_columns(sel), "")]
+                rows = [{**base, **r} for base in rows for r in found]
         return rows
 
     return rows_in(soup, "_root")
@@ -985,7 +990,30 @@ def fetch_clicked_static(url, selectors, timeout):
         ok = any(r.get(lid) for r in rows for lid in leaf_ids)
     else:
         ok = any(v for r in rows for v in r.values())
+    if not ok and not _root_matches(html, selectors):
+        # the page loaded but has nothing the sitemap looks for (e.g. an OEM number
+        # with no products, which autodoc redirects to its home page): an empty
+        # result, not a failure; a browser would find nothing either
+        return [{}]
     return rows if ok else None
+
+
+def _root_matches(html, selectors):
+    """True if any top-level selector finds something on the page."""
+    from bs4 import BeautifulSoup as _BS
+    soup = _BS(html, PARSER)
+    for sel in selectors:
+        if "_root" not in sel.get("parentSelectors", ["_root"]):
+            continue
+        css = sel.get("selector", "")
+        if not css or css in PARENT:
+            continue
+        try:
+            if soup.select_one(css):
+                return True
+        except Exception:
+            return True   # a selector we can't check here: let the browser decide
+    return False
 
 
 def _browser_submit(url, timeout, selectors, should_stop, wait_secs):
@@ -1086,8 +1114,11 @@ def fetch(url, retries, timeout, should_stop=None):
                 return None, f"HTTP {r.status}"
             last = f"HTTP {r.status}"
             if r.status == 403:
-                cf_blocked = True
-                break   # likely Cloudflare Turnstile; go straight to browser
+                body = r.data.decode("utf-8", errors="replace")
+                if "cloudflare" in r.headers.get("server", "").lower() or _is_cf_page(body):
+                    cf_blocked = True
+                    break   # Cloudflare's own block page: retrying the same way won't help
+                _slow_down()   # any other site: we are being refused for now, wait and retry
             if r.status in THROTTLED:
                 _slow_down()
         except Exception as e:  # timeouts, connection resets, DNS...

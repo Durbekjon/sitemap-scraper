@@ -772,6 +772,11 @@ class MainWindow(QMainWindow):
         if ask == QMessageBox.No:
             self._fs_ignore = True   # don't ask again until the next start
             return True
+        # a native flaresolverr.exe is much lighter than Docker: use it when there is one
+        if engine.launch_flaresolverr_exe():
+            if self._wait("Starting FlareSolverr…", engine.flaresolverr_running, 120):
+                self._fs_ignore = False
+                return True
         if not engine.docker_installed() and not self.install_docker():
             return False
         if not engine.docker_running():

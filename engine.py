@@ -230,6 +230,38 @@ def launch_docker():
         return False
 
 
+def flaresolverr_exe():
+    """Path of a native FlareSolverr program (the Windows release zip), or None.
+    Running it directly is much lighter than Docker on slow computers."""
+    names = ("flaresolverr.exe",) if sys.platform == "win32" else ("flaresolverr",)
+    exe = shutil.which("flaresolverr")
+    if exe:
+        return exe
+    app_dir = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve().parent
+    roots = [app_dir, Path.home(), Path("C:/"),
+             Path(os.environ.get("LOCALAPPDATA", "")), Path(os.environ.get("ProgramFiles", ""))]
+    for root in roots:
+        for folder in ("", "flaresolverr", "FlareSolverr", "flaresolverr/flaresolverr", "FlareSolverr/flaresolverr"):
+            for name in names:
+                p = root / folder / name
+                if p.is_file():
+                    return str(p)
+    return None
+
+
+def launch_flaresolverr_exe():
+    """Start the native FlareSolverr program. Returns False if there is none."""
+    exe = flaresolverr_exe()
+    if not exe:
+        return False
+    try:
+        subprocess.Popen([exe], cwd=str(Path(exe).parent),
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **_no_window())
+        return True
+    except OSError:
+        return False
+
+
 def start_flaresolverr():
     """Start the FlareSolverr container, creating it if needed.
     Returns (ok, message). The first creation downloads the image (can take minutes)."""
@@ -362,6 +394,7 @@ class Runner:
             if sm["status"] != "done":
                 sm["status"], sm["failed"] = "queued", 0
                 sm.pop("error", None)
+                sm.pop("last_error", None)
         self.store.save(scrape)
         threading.Thread(target=self._run, args=(scrape, stop), daemon=True).start()
 
