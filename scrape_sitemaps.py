@@ -703,6 +703,18 @@ def _click_and_extract(browser, url, selectors, timeout):
         ctx.close()
 
 
+def _install_patchright_chromium():
+    """Download patchright's Chromium. Runs patchright's own driver directly:
+    in the packaged app sys.executable is the app, and running it with
+    "-m patchright" would only open a second window of the app."""
+    import subprocess
+    from patchright._impl._driver import compute_driver_executable, get_driver_env
+    node, cli = compute_driver_executable()
+    flags = {"creationflags": 0x08000000} if sys.platform == "win32" else {}   # no console window
+    subprocess.run([node, cli, "install", "chromium"], env=get_driver_env(),
+                   check=True, capture_output=True, **flags)
+
+
 def _browser_thread_fn(ready):
     """Runs forever in its own thread; owns the entire browser session.
     Tries camoufox first (better CF fingerprint), falls back to patchright."""
@@ -738,6 +750,8 @@ def _browser_thread_fn(ready):
             try:
                 return _Camoufox(headless=True, i_know_what_im_doing=True)
             except Exception:
+                if getattr(sys, "frozen", False):
+                    raise   # in the packaged app sys.executable is the app itself
                 import subprocess
                 subprocess.run(
                     [sys.executable, "-m", "camoufox", "fetch"],
@@ -760,11 +774,7 @@ def _browser_thread_fn(ready):
         try:
             browser = pw.chromium.launch(headless=True)
         except Exception:
-            import subprocess
-            subprocess.run(
-                [sys.executable, "-m", "patchright", "install", "chromium"],
-                check=True,
-            )
+            _install_patchright_chromium()
             browser = pw.chromium.launch(headless=True)
         _run_loop(browser)
         try:
