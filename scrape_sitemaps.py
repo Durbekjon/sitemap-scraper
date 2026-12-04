@@ -731,6 +731,9 @@ def _click_and_extract(browser, url, selectors, timeout):
         ctx.close()
 
 
+_BW_START_ERROR = ""
+
+
 def _browser_proxy():
     """Playwright launch option for PROXY (Cloudflare's pass is tied to the IP)."""
     return {"proxy": {"server": PROXY}} if PROXY else {}
@@ -744,8 +747,11 @@ def _install_patchright_chromium():
     from patchright._impl._driver import compute_driver_executable, get_driver_env
     node, cli = compute_driver_executable()
     flags = {"creationflags": 0x08000000} if sys.platform == "win32" else {}   # no console window
-    subprocess.run([node, cli, "install", "chromium"], env=get_driver_env(),
-                   check=True, capture_output=True, **flags)
+    r = subprocess.run([node, cli, "install", "chromium"], env=get_driver_env(),
+                       capture_output=True, text=True, errors="replace", **flags)
+    if r.returncode:
+        out = (r.stderr or r.stdout or "").strip().splitlines()
+        raise RuntimeError("downloading Chromium failed: " + (out[-1] if out else f"exit code {r.returncode}"))
 
 
 def _browser_thread_fn(ready):
@@ -815,20 +821,31 @@ def _browser_thread_fn(ready):
             pw.stop()
         except Exception:
             pass
-    except Exception:
+    except Exception as e:
+        global _BW_START_ERROR
+        _BW_START_ERROR = f"{type(e).__name__}: {e}".strip()[:400]
         ready.set()
 
 
+_BW_READY = None
+
+
 def _start_browser_thread():
-    global _BW_THREAD
+    """Start the browser thread if needed and wait until it is ready. The first
+    start can download Chromium (~150 MB), so every caller waits for it, not
+    just the one that started it."""
+    global _BW_THREAD, _BW_READY, _BW_START_ERROR
     with _BW_T_LOCK:
         if _BW_THREAD is None or not _BW_THREAD.is_alive():
-            ready = threading.Event()
+            _BW_READY = threading.Event()
+            _BW_START_ERROR = ""
             _BW_THREAD = threading.Thread(
-                target=_browser_thread_fn, args=(ready,), daemon=True,
+                target=_browser_thread_fn, args=(_BW_READY,), daemon=True,
             )
             _BW_THREAD.start()
-            ready.wait(timeout=120)
+        ready = _BW_READY
+    if not ready.wait(timeout=900) and not _BW_START_ERROR:
+        _BW_START_ERROR = "still starting after 15 minutes (downloading Chromium?)"
 
 
 def __fetch_flaresolverr_unlocked(url, timeout):
@@ -928,6 +945,12 @@ def _expand_once(url, timeout, selectors=None):
                         make_el.insert_after(ul)
             except Exception:
                 pass
+        # mark the vehicle models as opened, as clicking them does on the site
+        # (sitemaps select the opened ones, e.g. "li.show")
+        for title in soup.select("li > span.product-info-block__item-list__title"):
+            li = title.parent
+            if "show" not in (li.get("class") or []):
+                li["class"] = (li.get("class") or []) + ["show"]
         # "Show OEM numbers" accordions: the site loads the list from /ajax/similar-oem
         def oem_html(article_id):
             """The list's HTML ("" if the product has none), or None if refused."""
@@ -1025,7 +1048,29 @@ def fetch_clicked_static(url, selectors, timeout):
         # with no products, which autodoc redirects to its home page): an empty
         # result, not a failure; a browser would find nothing either
         return [{}]
+    if not ok and not _click_targets_exist(html, selectors):
+        # nothing on the page to click (e.g. a product with no vehicle list): the
+        # clicked columns stay empty, and a browser would find no more
+        return rows or [{}]
     return rows if ok else None
+
+
+def _click_targets_exist(html, selectors):
+    """True if any click selector's buttons are on the page (or can't be checked)."""
+    from bs4 import BeautifulSoup as _BS
+    soup = _BS(html, PARSER)
+    for sel in selectors:
+        if sel["type"] != "SelectorElementClick":
+            continue
+        css = sel.get("clickElementSelector", "")
+        if not css:
+            return True
+        try:
+            if soup.select_one(css):
+                return True
+        except Exception:
+            return True   # a selector we can't check here: let the browser decide
+    return False
 
 
 def _root_matches(html, selectors):
@@ -1056,7 +1101,7 @@ def _browser_submit(url, timeout, selectors, should_stop, wait_secs):
         )
     _start_browser_thread()
     if _BW_QUEUE is None:
-        raise RuntimeError("Browser thread failed to start")
+        raise RuntimeError("Browser could not start" + (f": {_BW_START_ERROR}" if _BW_START_ERROR else ""))
     result = {"done": threading.Event()}
     with _BW_SEM:
         if should_stop and should_stop():
