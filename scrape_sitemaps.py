@@ -953,12 +953,47 @@ def _expand_once(url, timeout, selectors=None):
                 r3 = _fs({"cmd": "request.get", "url": ajax_url, "session": sid,
                            "maxTimeout": 30000})
                 if r3.get("status") == "ok":
+                    if "Verification required" in r3["solution"]["response"]:
+                        raise _SessionRefused()
                     frag = _BS(r3["solution"]["response"], PARSER)
                     ul = frag.find("ul")
                     if ul:
                         make_el.insert_after(ul)
+            except _SessionRefused:
+                raise
             except Exception:
                 pass
+        # vehicle lists the site loads when a model is clicked
+        for model_el in soup.select("[data-toggle-model]"):
+            vlist = model_el.find_next_sibling(attrs={"data-vehicles-list": True})
+            if vlist is None or vlist.find("li"):
+                continue
+            q = {k: model_el.get("data-" + a) for k, a in
+                 (("articleId", "article-id"), ("makerId", "maker-id"), ("modelId", "model-id"))}
+            if not all(q.values()):
+                continue
+            try:
+                r5 = _fs({"cmd": "request.get", "session": sid, "maxTimeout": 30000,
+                          "url": f"{base}/ajax/product/related/vehicles?articleId={q['articleId']}"
+                                 f"&makerId={q['makerId']}&modelId={q['modelId']}"})
+                body = r5["solution"]["response"]
+                if "Verification required" in body:
+                    raise _SessionRefused()
+                pre = _BS(body, PARSER).find("pre")
+                data = _js.loads(pre.get_text() if pre else _BS(body, PARSER).get_text())
+                for v in (data.get("vehicles") or {}).values() if isinstance(data.get("vehicles"), dict) else (data.get("vehicles") or []):
+                    li = soup.new_tag("li")
+                    li.append(_BS(v.get("title", ""), PARSER))
+                    vlist.append(li)
+            except _SessionRefused:
+                raise
+            except Exception:
+                pass
+        # mark the makes as opened, as clicking them does on the site
+        for make_el in soup.select("[data-toggle-maker]"):
+            item = make_el.parent
+            if item is not None and "show" not in (item.get("class") or []):
+                item["class"] = (item.get("class") or []) + ["show"]
         # mark the vehicle models as opened, as clicking them does on the site
         # (sitemaps select the opened ones, e.g. "li.show")
         for title in soup.select("li > span.product-info-block__item-list__title"):
