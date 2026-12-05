@@ -651,6 +651,107 @@ _OVERLAY_DISMISS_JS = """
 """
 
 
+def _clicked_rows_nested(page, selectors):
+    """Click like Web Scraper: open each parent button, then its child buttons
+    one by one, and read the data selectors after each last-level click. Needed
+    for accordions (e.g. autodoc's fitment), where opening one make closes the
+    others, so reading the page once at the end would only see the last make.
+    Returns None if the sitemap has no data selectors under click selectors."""
+    if _has_elements(selectors):
+        return None
+    clicks = [s for s in selectors if s["type"] == "SelectorElementClick"]
+    click_ids = {s["id"] for s in clicks}
+    leaf_sels = [s for s in selectors if s["type"] != "SelectorElementClick"
+                 and any(p in click_ids for p in s.get("parentSelectors", ["_root"]))]
+    if not leaf_sels:
+        return None
+    root_sels = [s for s in selectors if s["type"] != "SelectorElementClick"
+                 and all(p in ("_root", "_parent_") for p in s.get("parentSelectors", ["_root"]))]
+    children = {}
+    for c in clicks:
+        for par in c.get("parentSelectors", ["_root"]):
+            children.setdefault(par, []).append(c)
+    tops = [c for c in clicks if not any(p in click_ids for p in c.get("parentSelectors", ["_root"]))]
+    found = {s["id"]: [] for s in leaf_sels}
+    seen = {s["id"]: {} for s in leaf_sels}
+    shared_html = [page.content()]
+
+    def collect(click_id):
+        html = page.content()
+        soup = BeautifulSoup(html, PARSER)
+        for sel in leaf_sels:
+            if click_id not in sel.get("parentSelectors", []):
+                continue
+            for el in soup.select(sel["selector"]):
+                # the same element read again (e.g. after its list loaded): keep the fuller copy
+                key = str(el)[:400]
+                if key in seen[sel["id"]]:
+                    i = seen[sel["id"]][key]
+                    if len(str(el)) > len(str(found[sel["id"]][i][0])):
+                        found[sel["id"]][i] = (el, sel)
+                    continue
+                seen[sel["id"]][key] = len(found[sel["id"]])
+                found[sel["id"]].append((el, sel))
+
+    def any_visible(sels):
+        for k in sels:
+            try:
+                for e in page.locator(k["clickElementSelector"]).all():
+                    if e.is_visible():
+                        return True
+            except Exception:
+                pass
+        return False
+
+    def run(sel, depth=0):
+        try:
+            elements = page.locator(sel["clickElementSelector"]).all()
+        except Exception:
+            elements = []
+        for el in elements:
+            try:
+                if not el.is_visible():
+                    continue
+                el.scroll_into_view_if_needed(timeout=1000)
+                try:
+                    el.click(timeout=3000)
+                except Exception:
+                    el.click(force=True, timeout=1000)
+            except Exception:
+                continue
+            page.wait_for_timeout(max(int(sel.get("delay", 0) or 0), 600))
+            try:
+                page.wait_for_load_state("networkidle", timeout=3000)
+            except Exception:
+                pass
+            kids = children.get(sel["id"], [])
+            if kids and not any_visible(kids):
+                # it was open already and the click closed it: open it again
+                try:
+                    el.click(timeout=3000)
+                    page.wait_for_timeout(max(int(sel.get("delay", 0) or 0), 600))
+                except Exception:
+                    pass
+            for kid in kids:
+                if depth < 5:
+                    run(kid, depth + 1)
+            collect(sel["id"])
+
+    for top in tops:
+        run(top)
+    shared = extract(shared_html[0], root_sels) if root_sels else {}
+    cols = {}
+    for sel in leaf_sels:
+        key = sel["id"] + ("-src" if sel["type"] == "SelectorImage" else "")
+        cols[key] = [value_of(el, s) for el, s in found[sel["id"]]]
+        if sel["type"] == "SelectorLink":
+            cols[sel["id"] + "-href"] = [el.get("href", "") for el, _ in found[sel["id"]]]
+    n = max((len(v) for v in cols.values()), default=0)
+    if n == 0:
+        return [shared]
+    return [{**shared, **{k: (v[i] if i < len(v) else "") for k, v in cols.items()}} for i in range(n)]
+
+
 def _click_and_extract(browser, url, selectors, timeout):
     """Load page, execute the full click chain, then extract data from the
     expanded DOM. Returns a list of row dicts (one per expanded leaf element)."""
@@ -691,6 +792,10 @@ def _click_and_extract(browser, url, selectors, timeout):
             page.evaluate(_OVERLAY_DISMISS_JS)
         except Exception:
             pass
+
+        nested = _clicked_rows_nested(page, selectors)
+        if nested is not None:
+            return nested
 
         # Execute click selectors in topological order (parents before children)
         for click_sel in _click_order(selectors):
