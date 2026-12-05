@@ -739,6 +739,24 @@ def _browser_proxy():
     return {"proxy": {"server": PROXY}} if PROXY else {}
 
 
+def _launch_chromium(pw):
+    """Use the computer's own Chrome or Edge first (nothing to download), then
+    patchright's Chromium, downloading it if it is missing."""
+    errors = []
+    for channel in ("chrome", "msedge", None):
+        try:
+            kw = {"channel": channel} if channel else {}
+            return pw.chromium.launch(headless=True, **kw, **_browser_proxy())
+        except Exception as e:
+            errors.append(f"{channel or 'chromium'}: {str(e).splitlines()[0][:120]}")
+    try:
+        _install_patchright_chromium()
+        return pw.chromium.launch(headless=True, **_browser_proxy())
+    except Exception as e:
+        errors.append(f"after download: {str(e).splitlines()[0][:160]}")
+    raise RuntimeError("no browser found (" + "; ".join(errors) + ")")
+
+
 def _install_patchright_chromium():
     """Download patchright's Chromium. Runs patchright's own driver directly:
     in the packaged app sys.executable is the app, and running it with
@@ -747,7 +765,7 @@ def _install_patchright_chromium():
     from patchright._impl._driver import compute_driver_executable, get_driver_env
     node, cli = compute_driver_executable()
     flags = {"creationflags": 0x08000000} if sys.platform == "win32" else {}   # no console window
-    r = subprocess.run([node, cli, "install", "chromium"], env=get_driver_env(),
+    r = subprocess.run([node, cli, "install", "chromium", "chromium-headless-shell"], env=get_driver_env(),
                        capture_output=True, text=True, errors="replace", **flags)
     if r.returncode:
         out = (r.stderr or r.stdout or "").strip().splitlines()
@@ -810,11 +828,7 @@ def _browser_thread_fn(ready):
         return
     try:
         pw = _sync_playwright().start()
-        try:
-            browser = pw.chromium.launch(headless=True, **_browser_proxy())
-        except Exception:
-            _install_patchright_chromium()
-            browser = pw.chromium.launch(headless=True, **_browser_proxy())
+        browser = _launch_chromium(pw)
         _run_loop(browser)
         try:
             browser.close()
