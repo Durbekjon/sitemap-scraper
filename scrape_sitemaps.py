@@ -953,7 +953,62 @@ _OVERLAY_DISMISS_JS = """
 """
 
 
-def _clicked_rows_nested(page, selectors):
+class _Abandoned(Exception):
+    """The page's caller stopped waiting: stop clicking it."""
+
+
+def _xhr_tracker(page):
+    """Counts the page's XHR/fetch requests still loading (not trackers or
+    images, which keep "networkidle" from ever coming on sites like autodoc)."""
+    pending = {"n": 0}
+
+    def started(req):
+        if req.resource_type in ("xhr", "fetch"):
+            pending["n"] += 1
+
+    def ended(req):
+        if req.resource_type in ("xhr", "fetch"):
+            pending["n"] = max(0, pending["n"] - 1)
+
+    page.on("request", started)
+    page.on("requestfinished", ended)
+    page.on("requestfailed", ended)
+    return pending
+
+
+def _wait_loaded(page, pending, least_ms, most_ms=5000):
+    """Wait least_ms, then until no XHR/fetch is loading for 250 ms (at most most_ms)."""
+    page.wait_for_timeout(least_ms)
+    quiet, waited = 0, least_ms
+    while waited < most_ms:
+        if pending["n"] == 0:
+            quiet += 50
+            if quiet >= 250:
+                return
+        else:
+            quiet = 0
+        page.wait_for_timeout(50)
+        waited += 50
+
+
+def _elements_html(page, css):
+    """The matching elements, as small BeautifulSoup trees, read in the page:
+    much faster than reading the whole (large) page after every click."""
+    try:
+        pieces = page.eval_on_selector_all(css, "els => els.map(e => e.outerHTML)")
+    except Exception:
+        return None
+    out = []
+    for piece in pieces:
+        frag = BeautifulSoup(piece, PARSER)
+        body = frag.body or frag
+        el = next((c for c in body.children if getattr(c, "name", None)), None)
+        if el is not None:
+            out.append(el)
+    return out
+
+
+def _clicked_rows_nested(page, selectors, abort=None):
     """Click like Web Scraper: open each parent button, then its child buttons
     one by one, and read the data selectors after each last-level click. Needed
     for accordions (e.g. autodoc's fitment), where opening one make closes the
@@ -977,14 +1032,22 @@ def _clicked_rows_nested(page, selectors):
     found = {s["id"]: [] for s in leaf_sels}
     seen = {s["id"]: {} for s in leaf_sels}
     shared_html = [page.content()]
+    pending = _xhr_tracker(page)
+    soup_cache = {}
+
+    def matches(css):
+        got = _elements_html(page, css)
+        if got is None:   # a selector the browser can't run: read the whole page
+            if "soup" not in soup_cache:
+                soup_cache["soup"] = BeautifulSoup(page.content(), PARSER)
+            got = soup_cache.pop("soup").select(css)
+        return got
 
     def collect(click_id):
-        html = page.content()
-        soup = BeautifulSoup(html, PARSER)
         for sel in leaf_sels:
             if click_id not in sel.get("parentSelectors", []):
                 continue
-            for el in soup.select(sel["selector"]):
+            for el in matches(sel["selector"]):
                 # the same element read again (e.g. after its list loaded): keep the fuller copy
                 key = str(el)[:400]
                 if key in seen[sel["id"]]:
@@ -1010,7 +1073,10 @@ def _clicked_rows_nested(page, selectors):
             elements = page.locator(sel["clickElementSelector"]).all()
         except Exception:
             elements = []
+        least = min(max(int(sel.get("delay", 0) or 0), 300), 2000)
         for el in elements:
+            if abort and abort():
+                raise _Abandoned()
             try:
                 if not el.is_visible():
                     continue
@@ -1021,17 +1087,13 @@ def _clicked_rows_nested(page, selectors):
                     el.click(force=True, timeout=1000)
             except Exception:
                 continue
-            page.wait_for_timeout(max(int(sel.get("delay", 0) or 0), 600))
-            try:
-                page.wait_for_load_state("networkidle", timeout=3000)
-            except Exception:
-                pass
+            _wait_loaded(page, pending, least)
             kids = children.get(sel["id"], [])
             if kids and not any_visible(kids):
                 # it was open already and the click closed it: open it again
                 try:
                     el.click(timeout=3000)
-                    page.wait_for_timeout(max(int(sel.get("delay", 0) or 0), 600))
+                    _wait_loaded(page, pending, least)
                 except Exception:
                     pass
             for kid in kids:
@@ -1054,7 +1116,7 @@ def _clicked_rows_nested(page, selectors):
     return [{**shared, **{k: (v[i] if i < len(v) else "") for k, v in cols.items()}} for i in range(n)]
 
 
-def _click_and_extract(browser, url, selectors, timeout):
+def _click_and_extract(browser, url, selectors, timeout, abort=None):
     """Load page, execute the full click chain, then extract data from the
     expanded DOM. Returns a list of row dicts (one per expanded leaf element)."""
     import time as _time
@@ -1095,7 +1157,7 @@ def _click_and_extract(browser, url, selectors, timeout):
         except Exception:
             pass
 
-        nested = _clicked_rows_nested(page, selectors)
+        nested = _clicked_rows_nested(page, selectors, abort)
         if nested is not None:
             return nested
 
@@ -1200,7 +1262,8 @@ def _browser_thread_fn(ready):
             result["started"].set()
             try:
                 if selectors is not None:
-                    result["rows"] = _click_and_extract(browser, url, selectors, timeout)
+                    result["rows"] = _click_and_extract(browser, url, selectors, timeout,
+                                                        lambda: result.get("abandoned"))
                 else:
                     result["html"] = _solve_and_fetch(browser, url, timeout)
             except Exception as e:
