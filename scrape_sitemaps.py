@@ -22,6 +22,7 @@ selectors are skipped with a message instead of being scraped wrongly.
 Requires: pip3 install beautifulsoup4 lxml urllib3 certifi
 """
 import argparse
+import contextvars
 import csv
 import queue
 import json
@@ -137,6 +138,28 @@ PARENT = ("_parent_", "_parent")   # "the element itself" (Web Scraper accepts b
 GONE = {404, 410}  # page does not exist: record an empty row, don't retry
 ORDER, START = "web-scraper-order", "web-scraper-start-url"
 GATE = threading.Semaphore(48)  # replaced in main() from --workers
+
+
+# -------------------------------------------------------------------- log --
+
+# where log lines go for the page being scraped: set by the caller (the app
+# writes them to the scrape's log file); nothing is logged when unset
+LOG_SINK = contextvars.ContextVar("LOG_SINK", default=None)
+
+
+def log_event(msg):
+    sink = LOG_SINK.get()
+    if sink is not None:
+        try:
+            sink(msg)
+        except Exception:
+            pass
+
+
+def _in_context(fn):
+    """fn for another thread, logging to the same place as this one."""
+    ctx = contextvars.copy_context()
+    return lambda *a, **k: ctx.copy().run(fn, *a, **k)
 
 
 # ---------------------------------------------------------------- sitemap --
@@ -473,7 +496,11 @@ def crawl_rows(start_url, html, selectors, get_html, should_stop=None):
         if not urls:
             return []
         with ThreadPoolExecutor(min(6, len(urls))) as pool:
-            return list(zip(urls, pool.map(get_html, urls)))
+            pages = list(zip(urls, pool.map(_in_context(get_html), urls)))
+        for u, page in pages:
+            if not page:
+                log_event(f"crawl: could not load linked page: {u}")
+        return pages
 
     def new_urls(urls):
         out = []
@@ -536,6 +563,8 @@ def crawl_rows(start_url, html, selectors, get_html, should_stop=None):
                     if limit:
                         targets = targets[:limit]
                 fresh = new_urls([u for _, u in targets])
+                log_event(f"crawl: {sel['id']} ({t}) on {base}: {len(targets)} links, "
+                          f"{len(fresh)} new, {budget['left']} pages left in the budget")
                 label = {u: el for el, u in targets}
                 for u, page in fetch_all(fresh):
                     if not page:
@@ -1213,6 +1242,8 @@ def __fetch_flaresolverr_expanded_unlocked(url, timeout, tries=3, selectors=None
         try:
             return _expand_once(url, timeout, selectors)
         except _SessionRefused:
+            log_event(f"FlareSolverr session {i + 1}/{tries}: the site refused the AJAX requests"
+                      f" (\"Verification required\"): {url}")
             if i == tries - 1:
                 raise RuntimeError("FlareSolverr: the site refused the AJAX requests")
             time.sleep(5 * (i + 1))   # back off: refusals come in bursts
@@ -1245,8 +1276,11 @@ def _expand_once(url, timeout, selectors=None):
         raise RuntimeError("FlareSolverr: session create failed")
     sid = r["session"]
     try:
+        t0 = time.time()
         r2 = _fs({"cmd": "request.get", "url": url, "session": sid,
                   "maxTimeout": _to * 1000})
+        log_event(f"FlareSolverr page load: {r2.get('status')} {r2.get('message', '')!s:.120} "
+                  f"in {time.time() - t0:.1f}s: {url}")
         if r2.get("status") != "ok":
             raise RuntimeError("FlareSolverr: page load failed")
         html = r2["solution"]["response"]
@@ -1400,6 +1434,7 @@ def fetch_clicked_static(url, selectors, timeout):
             break
         except Exception as e:
             _LAST_STATIC_ERROR[url] = f"{type(e).__name__}: {e}"[:300]
+            log_event(f"FlareSolverr try {attempt + 1}/2 failed: {_LAST_STATIC_ERROR[url]}")
             if attempt:
                 return None
             time.sleep(3)
@@ -1416,6 +1451,8 @@ def fetch_clicked_static(url, selectors, timeout):
         # nothing on the page to click (e.g. a product with no vehicle list): the
         # clicked columns stay empty, and a browser would find no more
         return rows or [{}]
+    if not ok:
+        log_event(f"FlareSolverr page has none of the clicked data; the browser will be used: {url}")
     return rows if ok else None
 
 
@@ -1467,6 +1504,8 @@ def _browser_submit(url, timeout, selectors, should_stop, wait_secs):
     if _BW_QUEUE is None:
         raise RuntimeError("Browser could not start" + (f": {_BW_START_ERROR}" if _BW_START_ERROR else ""))
     result = {"done": threading.Event(), "started": threading.Event()}
+    log_event(f"browser: queued{' (with clicks)' if selectors else ''}: {url}")
+    t0 = time.time()
     with _BW_SEM:
         if should_stop and should_stop():
             raise RuntimeError("stopped")
@@ -1477,8 +1516,18 @@ def _browser_submit(url, timeout, selectors, should_stop, wait_secs):
             if (should_stop and should_stop()) or not (_BW_THREAD and _BW_THREAD.is_alive()):
                 result["abandoned"] = True
                 raise RuntimeError("stopped" if should_stop and should_stop() else "browser stopped")
+        log_event(f"browser: started after {time.time() - t0:.1f}s in the queue: {url}")
+        t1 = time.time()
         if not result["done"].wait(timeout=wait_secs):
             result["abandoned"] = True
+            log_event(f"browser: no result after {wait_secs}s, gave up: {url}")
+        elif "err" in result:
+            log_event(f"browser: error after {time.time() - t1:.1f}s: "
+                      f"{type(result['err']).__name__}: {result['err']}")
+        else:
+            got = result.get("rows")
+            log_event(f"browser: done in {time.time() - t1:.1f}s"
+                      + (f", {len(got)} rows" if got is not None else "") + f": {url}")
     return result
 
 
@@ -1541,8 +1590,11 @@ def fetch(url, retries, timeout, should_stop=None):
     cf_blocked = False
     for attempt in range(retries + 1):
         _pause(0, should_stop)
+        t0 = time.time()
         try:
             r = http().request("GET", url, timeout=urllib3.Timeout(connect=10, read=timeout))
+            log_event(f"GET {url} -> HTTP {r.status}, {len(r.data)} bytes, {time.time() - t0:.1f}s"
+                      f" (try {attempt + 1}/{retries + 1})")
             if r.status == 200:
                 if _COOL["step"] and time.time() > _COOL["until"] + 120:
                     _COOL["step"] = 0
@@ -1555,8 +1607,10 @@ def fetch(url, retries, timeout, should_stop=None):
                     return html, None
                 cf_blocked = True
                 last = "Cloudflare challenge"
+                log_event(f"Cloudflare challenge page: {url}")
                 break   # retrying with urllib3 won't help
             if r.status in GONE:
+                log_event(f"page gone (HTTP {r.status}), saved as an empty row: {url}")
                 return None, f"HTTP {r.status}"
             last = f"HTTP {r.status}"
             if r.status == 403:
@@ -1564,20 +1618,30 @@ def fetch(url, retries, timeout, should_stop=None):
                 if "cloudflare" in r.headers.get("server", "").lower() or _is_cf_page(body):
                     cf_blocked = True
                     break   # Cloudflare's own block page: retrying the same way won't help
+                log_event(f"refused (HTTP 403): slowing down: {url}")
                 _slow_down()   # any other site: we are being refused for now, wait and retry
             if r.status in THROTTLED:
+                log_event(f"throttled (HTTP {r.status}): slowing down: {url}")
                 _slow_down()
         except Exception as e:  # timeouts, connection resets, DNS...
             last = f"{type(e).__name__}: {e}"
+            log_event(f"GET {url} failed after {time.time() - t0:.1f}s (try {attempt + 1}/{retries + 1}): {last}")
         if attempt < retries:
             _pause(min(60, 3 * 2 ** attempt), should_stop)
     if cf_blocked:
         if FLARESOLVERR_URL:
+            log_event(f"trying FlareSolverr: {url}")
             try:
-                return _fetch_flaresolverr(url, timeout), None
-            except Exception:
-                pass
-        return _fetch_browser(url, timeout, should_stop), None
+                html = _fetch_flaresolverr(url, timeout)
+                log_event(f"FlareSolverr OK, {len(html)} chars: {url}")
+                return html, None
+            except Exception as e:
+                log_event(f"FlareSolverr failed: {type(e).__name__}: {e}")
+        log_event(f"trying the browser: {url}")
+        html = _fetch_browser(url, timeout, should_stop)
+        log_event(f"browser OK, {len(html)} chars: {url}")
+        return html, None
+    log_event(f"giving up after {retries + 1} tries: {url}: {last}")
     raise RuntimeError(last)
 
 

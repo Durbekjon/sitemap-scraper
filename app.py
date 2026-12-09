@@ -1,6 +1,7 @@
 """Sitemap Scraper By Durbek & Bek desktop app (PySide6)."""
 import json
 import os
+import shutil
 import sys
 import time
 from pathlib import Path
@@ -440,11 +441,14 @@ class MainWindow(QMainWindow):
         self.stop_btn = button("Stop")
         self.csv_btn = button("Download CSV")
         self.xlsx_btn = button("Download Excel")
+        self.log_btn = button("Download log")
+        self.log_btn.setToolTip("Everything that happened while scraping: every page, retry, error and its reason")
         self.del_btn = button("Delete", "danger")
         self.start_btn.clicked.connect(self.start_selected)
         self.stop_btn.clicked.connect(lambda: self.selected() and self.runner.stop(self.selected()))
         self.csv_btn.clicked.connect(lambda: self.download("csv"))
         self.xlsx_btn.clicked.connect(lambda: self.download("xlsx"))
+        self.log_btn.clicked.connect(self.download_log)
         self.del_btn.clicked.connect(self.delete_selected)
         titles = QVBoxLayout()
         titles.setSpacing(2)
@@ -452,7 +456,7 @@ class MainWindow(QMainWindow):
         titles.addWidget(self.detail_sub)
         btns = QHBoxLayout()
         btns.setSpacing(8)
-        for b in (self.start_btn, self.stop_btn, self.csv_btn, self.xlsx_btn, self.del_btn):
+        for b in (self.start_btn, self.stop_btn, self.csv_btn, self.xlsx_btn, self.log_btn, self.del_btn):
             btns.addWidget(b)
         head = QHBoxLayout()
         head.addLayout(titles, 1)
@@ -610,6 +614,7 @@ class MainWindow(QMainWindow):
         can_export = bool(s) and not running and has_rows and s["status"] in ("done", "incomplete", "paused")
         self.csv_btn.setEnabled(can_export)
         self.xlsx_btn.setEnabled(can_export)
+        self.log_btn.setEnabled(bool(s) and engine.log_path(self.store, s).exists())   # also while running
         self.del_btn.setEnabled(bool(s) and not running)
 
     # ------------------------------------------------------------ actions --
@@ -850,6 +855,29 @@ class MainWindow(QMainWindow):
             msg += f"\n\n{truncated} cells were longer than Excel allows and were cut. Use CSV for the full text."
         QMessageBox.information(self, APP_NAME, msg)
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
+
+    def download_log(self):
+        s = self.selected()
+        if not s:
+            return
+        src = engine.log_path(self.store, s)
+        if not src.exists():
+            QMessageBox.information(self, APP_NAME, "This scrape has no log yet: start it first.")
+            return
+        name = f"{s['name']}_{s['id']}_log.txt"
+        dest, _ = QFileDialog.getSaveFileName(self, "Save the log", str(Path.home() / name), "Text files (*.txt *.log)")
+        if not dest:
+            return
+        try:
+            shutil.copyfile(src, dest)
+        except Exception as e:
+            QMessageBox.critical(self, APP_NAME, f"Could not save the log:\n{e}")
+            return
+        msg = f"Saved the log to:\n{dest}"
+        if self.runner.is_running(s):
+            msg += "\n\nThe scrape is still running: the log has everything up to now."
+        QMessageBox.information(self, APP_NAME, msg)
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(Path(dest).parent)))
 
     def delete_selected(self):
         s = self.selected()

@@ -22,8 +22,10 @@ from scrape_sitemaps import (
     ORDER, START, BeautifulSoup, PARSER, FLARESOLVERR_URL,
     columns_for, done_urls, extract_rows, fetch, load_sitemap,
     _has_click_selectors, _extract_clicked, needs_crawl, crawl_rows,
-    fetch_clicked_static,
+    fetch_clicked_static, LOG_SINK, log_event,
 )
+import scrape_sitemaps as _ss
+import traceback
 
 APP_NAME = "Sitemap Scraper By Durbek & Bek"  # fixed; there is no setting that changes it
 # Folder where scrapes are stored. Kept under the first name of the app so that
@@ -398,6 +400,28 @@ class Store:
         shutil.rmtree(self.dir(scrape), ignore_errors=True)
 
 
+class ScrapeLog:
+    """The scrape's log file (scrape.log in its folder): everything that
+    happens while it runs, one timestamped line per event."""
+
+    def __init__(self, path):
+        self.path = path
+        self.lock = threading.Lock()
+
+    def write(self, msg, where=""):
+        stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+        thread = threading.current_thread().name
+        line = f"{stamp} [{thread}]" + (f" [{where}]" if where else "") + f" {msg}"
+        text = "\n".join(l if i == 0 else "    " + l for i, l in enumerate(line.splitlines())) + "\n"
+        with self.lock:
+            with open(self.path, "a", encoding="utf-8") as f:
+                f.write(text)
+
+
+def log_path(store, scrape):
+    return store.dir(scrape) / "scrape.log"
+
+
 class _Stopped(Exception):
     pass
 
@@ -440,12 +464,19 @@ class Runner:
     def _run(self, scrape, stop):
         gate = threading.Semaphore(TOTAL_WORKERS)
         todo = [sm for sm in scrape["sitemaps"] if sm["status"] != "done"]
+        slog = ScrapeLog(log_path(self.store, scrape))
+        slog.write(f"=== run started: scrape \"{scrape['name']}\", {len(todo)} sitemaps to do "
+                   f"(of {len(scrape['sitemaps'])}); workers {TOTAL_WORKERS}, parallel sitemaps "
+                   f"{PARALLEL_SITEMAPS}, retries {RETRIES}, timeout {TIMEOUT}s, delay {DELAY}s; "
+                   f"FlareSolverr {_ss.FLARESOLVERR_URL or 'off'}; proxy {_ss.PROXY or 'off'}")
 
         def one(sm):
             try:
-                self._run_sitemap(scrape, sm, stop, gate)
+                self._run_sitemap(scrape, sm, stop, gate, slog)
             except Exception as e:
                 sm["status"], sm["error"] = "error", str(e)
+                slog.write(f"sitemap stopped with an error: {type(e).__name__}: {e}\n"
+                           + traceback.format_exc(), sm["name"])
 
         try:
             with ThreadPoolExecutor(PARALLEL_SITEMAPS) as pool:
@@ -458,8 +489,11 @@ class Runner:
                 scrape["status"] = "paused" if stop.is_set() else "incomplete"
             self.store.save(scrape)
             self.stops.pop(scrape["id"], None)
+            slog.write(f"=== run ended: {scrape['status']}" + "".join(
+                f"\n{sm['name']}: {sm['status']}, {sm.get('done', 0)}/{sm.get('total', 0)} URLs done, "
+                f"{sm.get('failed', 0)} failed, {sm.get('rows', 0)} rows" for sm in scrape["sitemaps"]))
 
-    def _run_sitemap(self, scrape, sm, stop, gate):
+    def _run_sitemap(self, scrape, sm, stop, gate, slog):
         if stop.is_set():
             sm["status"] = "paused"
             return
@@ -473,6 +507,9 @@ class Runner:
         sm["total"], sm["done"], sm["failed"] = len(urls), len(done), 0
         stamp = int(time.time())
         index = {u: i + 1 for i, u in enumerate(urls)}
+        types = sorted({x["type"] for x in selectors})
+        slog.write(f"sitemap started: {len(urls)} URLs, {len(done)} already done, {len(todo)} to do; "
+                   f"{len(selectors)} selectors ({', '.join(types)})", sm["name"])
 
         use_clicks = _has_click_selectors(selectors)
         _click_ids_set = {s["id"] for s in selectors if s["type"] == "SelectorElementClick"}
@@ -483,6 +520,9 @@ class Runner:
         )
 
         crawl = needs_crawl(selectors)
+        slog.write("method: " + ("crawl (follows links / pagination)" if crawl else
+                                 "clicks (FlareSolverr, then the browser)" if use_clicks else
+                                 "plain page fetch"), sm["name"])
 
         def page_html(u):
             """A linked page's HTML, or None if it is gone or fails."""
@@ -492,8 +532,11 @@ class Runner:
                 return None
 
         def work(url):
+            LOG_SINK.set(lambda m: slog.write(m, sm["name"]))
             if stop.is_set():
                 raise _Stopped()
+            t0 = time.time()
+            log_event(f"page {index[url]}/{len(urls)} start: {url}")
             with gate:
                 if stop.is_set():
                     raise _Stopped()
@@ -505,6 +548,7 @@ class Runner:
                     static_ok = found is not None
                     if not static_ok:
                         from scrape_sitemaps import _fetch_browser_rows, _LAST_STATIC_ERROR
+                        log_event(f"FlareSolverr path did not work, using the browser: {url}")
                         try:
                             found = _fetch_browser_rows(url, selectors, TIMEOUT, stop.is_set)
                         except Exception as e:
@@ -520,6 +564,9 @@ class Runner:
                     found = extract_rows(html, selectors) if html is not None else [{}]
                 if DELAY:
                     time.sleep(DELAY)
+            filled = sum(1 for r in found for v in r.values() if v)
+            log_event(f"page {index[url]}/{len(urls)} done in {time.time() - t0:.1f}s: "
+                      f"{len(found)} rows, {filled} filled cells: {url}")
             blank = dict.fromkeys(fields, "")
             return [{**blank, **r, ORDER: f"{stamp}-{index[url]}", START: url} for r in found]
 
@@ -538,6 +585,9 @@ class Runner:
                     except Exception as e:
                         sm["failed"] += 1
                         sm["last_error"] = f"{type(e).__name__}: {e}"[:500]   # why the last page failed
+                        slog.write(f"page FAILED: {futures[fut]}: {type(e).__name__}: {e}\n"
+                                   + "".join(traceback.format_exception(type(e), e, e.__traceback__)),
+                                   sm["name"])
                         continue
                     w.writerows(rows)
                     f.flush()
@@ -552,6 +602,8 @@ class Runner:
         else:
             sm["status"] = "paused" if stop.is_set() else "incomplete"
         self.store.save(scrape)
+        slog.write(f"sitemap {sm['status']}: {sm['done']}/{len(urls)} URLs done, {sm['failed']} failed, "
+                   f"{sm.get('rows', 0)} rows in total", sm["name"])
 
 
 def export(store, scrape, dest, fmt):
