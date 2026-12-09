@@ -110,7 +110,72 @@ def _fs_get(url, timeout):
             pass
 
 
-FS_SLOTS = threading.BoundedSemaphore(2)   # autodoc refuses OEM requests with 4 sessions at once
+class _AdaptiveSlots:
+    """How many FlareSolverr sessions run at once. Starts at `start`; after
+    `grow_after` pages in a row that the site accepted, one more (up to `most`);
+    when the site refuses (autodoc does with too many sessions), one fewer
+    (down to 1)."""
+
+    def __init__(self, start=4, most=8, grow_after=3):
+        self.limit, self.most, self.grow_after = start, most, grow_after
+        self.busy, self.streak = 0, 0
+        self.cond = threading.Condition()
+
+    def __enter__(self):
+        with self.cond:
+            while self.busy >= self.limit:
+                self.cond.wait()
+            self.busy += 1
+        return self
+
+    def __exit__(self, *exc):
+        with self.cond:
+            self.busy -= 1
+            self.cond.notify_all()
+
+    def accepted(self):
+        with self.cond:
+            self.streak += 1
+            if self.streak >= self.grow_after and self.limit < self.most:
+                self.limit += 1
+                self.streak = 0
+                log_event(f"FlareSolverr: the site accepts, now {self.limit} sessions at once")
+                self.cond.notify_all()
+
+    def refused(self):
+        with self.cond:
+            self.streak = 0
+            if self.limit > 1:
+                self.limit -= 1
+                log_event(f"FlareSolverr: the site refused, now {self.limit} sessions at once")
+
+
+FS_SLOTS = _AdaptiveSlots()
+
+# when the site refuses FlareSolverr's AJAX requests page after page, every
+# page wastes minutes on refused sessions before the browser gets it: after
+# REFUSED_PAGES_LIMIT pages in a row, send pages straight to the browser for
+# REFUSED_PAUSE seconds, then try FlareSolverr again
+REFUSED_PAGES_LIMIT, REFUSED_PAUSE = 2, 600
+_REFUSED = {"streak": 0, "until": 0.0}
+_REFUSED_LOCK = threading.Lock()
+
+
+def _refusal_skip():
+    with _REFUSED_LOCK:
+        return time.time() < _REFUSED["until"]
+
+
+def _note_refused_page(refused):
+    with _REFUSED_LOCK:
+        if not refused:
+            _REFUSED["streak"] = 0
+            return
+        _REFUSED["streak"] += 1
+        if _REFUSED["streak"] >= REFUSED_PAGES_LIMIT and time.time() >= _REFUSED["until"]:
+            _REFUSED["until"] = time.time() + REFUSED_PAUSE
+            log_event(f"FlareSolverr: the site refused {_REFUSED['streak']} pages in a row; "
+                      f"pages go straight to the browser for the next {REFUSED_PAUSE // 60} minutes")
 
 # scraped cells (HTML tables) can be far longer than csv's default 128 KB limit
 csv.field_size_limit(2 ** 31 - 1)
@@ -1226,7 +1291,7 @@ def _fetch_flaresolverr(url, timeout):
         return __fetch_flaresolverr_unlocked(url, timeout)
 
 
-def _fetch_flaresolverr_expanded(url, timeout, tries=3, selectors=None):
+def _fetch_flaresolverr_expanded(url, timeout, tries=2, selectors=None):
     """selectors given: load the AJAX content only if they would click it open."""
     with FS_SLOTS:
         return __fetch_flaresolverr_expanded_unlocked(url, timeout, tries, selectors)
@@ -1236,16 +1301,27 @@ class _SessionRefused(Exception):
     pass
 
 
-def __fetch_flaresolverr_expanded_unlocked(url, timeout, tries=3, selectors=None):
+class _Refused(RuntimeError):
+    """The site refused every session for a page: retrying soon won't help."""
+
+
+def __fetch_flaresolverr_expanded_unlocked(url, timeout, tries=2, selectors=None):
     """_expand_once, with a fresh FlareSolverr session if the site refuses one."""
     for i in range(tries):
         try:
-            return _expand_once(url, timeout, selectors)
+            html = _expand_once(url, timeout, selectors)
+            FS_SLOTS.accepted()
+            _note_refused_page(False)
+            return html
         except _SessionRefused:
+            FS_SLOTS.refused()
             log_event(f"FlareSolverr session {i + 1}/{tries}: the site refused the AJAX requests"
                       f" (\"Verification required\"): {url}")
             if i == tries - 1:
-                raise RuntimeError("FlareSolverr: the site refused the AJAX requests")
+                _note_refused_page(True)
+                raise _Refused("FlareSolverr: the site refused the AJAX requests")
+            if _refusal_skip():
+                raise _Refused("FlareSolverr: the site refuses the AJAX requests (other pages too)")
             time.sleep(5 * (i + 1))   # back off: refusals come in bursts
 
 
@@ -1426,6 +1502,10 @@ def fetch_clicked_static(url, selectors, timeout):
                 and any(p in click_ids for p in s.get("parentSelectors", ["_root"]))}
     if not leaf_ids and not _has_elements(selectors):
         return None
+    if _refusal_skip():
+        _LAST_STATIC_ERROR[url] = "FlareSolverr skipped: the site is refusing its AJAX requests"
+        log_event(f"FlareSolverr skipped (the site is refusing it), straight to the browser: {url}")
+        return None
     for attempt in range(2):   # FlareSolverr sometimes fails a page (HTTP 500): one more try
         try:
             # one page load: in a session, with the AJAX content added if needed
@@ -1435,7 +1515,7 @@ def fetch_clicked_static(url, selectors, timeout):
         except Exception as e:
             _LAST_STATIC_ERROR[url] = f"{type(e).__name__}: {e}"[:300]
             log_event(f"FlareSolverr try {attempt + 1}/2 failed: {_LAST_STATIC_ERROR[url]}")
-            if attempt:
+            if attempt or isinstance(e, _Refused):
                 return None
             time.sleep(3)
     if leaf_ids:
