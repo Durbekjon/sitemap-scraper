@@ -801,6 +801,8 @@ _BW_QUEUE   = None             # queue.Queue, set by the browser thread on start
 _BW_THREAD  = None
 _BW_T_LOCK  = threading.Lock()
 BW_COUNT    = 3                # browsers working at the same time
+BW_IDLE_LIMIT = 180            # give up a page when its browser made no click for this long
+BW_PAGE_LIMIT = 1800           # ... or after this long in all
 _BW_EXTRA   = []               # threads of the browsers after the first
 _BW_SHARED_Q = queue.Queue()   # pages for the browsers: each takes the next one
 _BW_SEM     = threading.Semaphore(BW_COUNT * 2)   # pages waiting or open in the browsers at once
@@ -1262,8 +1264,12 @@ def _browser_thread_fn(ready):
             result["started"].set()
             try:
                 if selectors is not None:
-                    result["rows"] = _click_and_extract(browser, url, selectors, timeout,
-                                                        lambda: result.get("abandoned"))
+                    def still_wanted():
+                        # called before every click: also shows the waiter the page is moving
+                        result["clicks"] = result.get("clicks", 0) + 1
+                        result["last"] = time.time()
+                        return result.get("abandoned")
+                    result["rows"] = _click_and_extract(browser, url, selectors, timeout, still_wanted)
                 else:
                     result["html"] = _solve_and_fetch(browser, url, timeout)
             except Exception as e:
@@ -1680,15 +1686,31 @@ def _browser_submit(url, timeout, selectors, should_stop, wait_secs):
                 raise RuntimeError("stopped" if should_stop and should_stop() else "browser stopped")
         log_event(f"browser: started after {time.time() - t0:.1f}s in the queue: {url}")
         t1 = time.time()
-        if not result["done"].wait(timeout=wait_secs):
-            result["abandoned"] = True
-            log_event(f"browser: no result after {wait_secs}s, gave up: {url}")
+        # a page with many lists to open can take long: give up only when the
+        # browser has not moved on it (no click) for BW_IDLE_LIMIT seconds,
+        # or after BW_PAGE_LIMIT seconds in all
+        result["last"] = t1
+        gave_up = None
+        while not result["done"].wait(timeout=5):
+            now = time.time()
+            if should_stop and should_stop():
+                gave_up = "stopped"
+            elif now - result["last"] > min(wait_secs, BW_IDLE_LIMIT):
+                gave_up = f"no progress for {now - result['last']:.0f}s"
+            elif now - t1 > BW_PAGE_LIMIT:
+                gave_up = f"over {BW_PAGE_LIMIT}s"
+            if gave_up:
+                result["abandoned"] = True
+                log_event(f"browser: gave up ({gave_up}, {result.get('clicks', 0)} clicks done): {url}")
+                break
+        if gave_up:
+            pass   # result has no rows: the caller reports the time-out
         elif "err" in result:
             log_event(f"browser: error after {time.time() - t1:.1f}s: "
                       f"{type(result['err']).__name__}: {result['err']}")
         else:
             got = result.get("rows")
-            log_event(f"browser: done in {time.time() - t1:.1f}s"
+            log_event(f"browser: done in {time.time() - t1:.1f}s, {result.get('clicks', 0)} clicks"
                       + (f", {len(got)} rows" if got is not None else "") + f": {url}")
     return result
 
