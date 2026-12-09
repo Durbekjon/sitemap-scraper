@@ -1308,6 +1308,9 @@ class _Refused(RuntimeError):
 def __fetch_flaresolverr_expanded_unlocked(url, timeout, tries=2, selectors=None):
     """_expand_once, with a fresh FlareSolverr session if the site refuses one."""
     for i in range(tries):
+        if _refusal_skip():
+            # the site started refusing while this page waited for a session
+            raise _Refused("FlareSolverr skipped: the site is refusing its AJAX requests")
         try:
             html = _expand_once(url, timeout, selectors)
             FS_SLOTS.accepted()
