@@ -800,7 +800,10 @@ window.onload = function() {{
 _BW_QUEUE   = None             # queue.Queue, set by the browser thread on startup
 _BW_THREAD  = None
 _BW_T_LOCK  = threading.Lock()
-_BW_SEM     = threading.Semaphore(3)   # at most 3 URLs waiting in the queue at once
+BW_COUNT    = 3                # browsers working at the same time
+_BW_EXTRA   = []               # threads of the browsers after the first
+_BW_SHARED_Q = queue.Queue()   # pages for the browsers: each takes the next one
+_BW_SEM     = threading.Semaphore(BW_COUNT * 2)   # pages waiting or open in the browsers at once
 
 # FlareSolverr CF-clearance cookies cached per domain so each URL doesn't re-solve.
 # Entry: domain -> {"cookies": [...], "ua": "...", "ts": float}
@@ -1180,7 +1183,7 @@ def _browser_thread_fn(ready):
     """Runs forever in its own thread; owns the entire browser session.
     Tries camoufox first (better CF fingerprint), falls back to patchright."""
     global _BW_QUEUE
-    q = queue.Queue()
+    q = _BW_SHARED_Q
 
     def _run_loop(browser):
         global _BW_QUEUE
@@ -1229,7 +1232,7 @@ def _browser_thread_fn(ready):
                 _run_loop(browser)
             return
         except Exception:
-            _BW_QUEUE = None
+            pass   # the queue is shared with the other browsers: leave it; try Chromium
 
     if not _PATCHRIGHT:
         ready.set()
@@ -1268,6 +1271,19 @@ def _start_browser_thread():
         ready = _BW_READY
     if not ready.wait(timeout=900) and not _BW_START_ERROR:
         _BW_START_ERROR = "still starting after 15 minutes (downloading Chromium?)"
+    # the first browser works: start the others, which take pages from the same queue
+    if _BW_QUEUE is not None:
+        with _BW_T_LOCK:
+            _BW_EXTRA[:] = [t for t in _BW_EXTRA if t.is_alive()]
+            while len(_BW_EXTRA) < BW_COUNT - 1:
+                t = threading.Thread(target=_browser_thread_fn, args=(threading.Event(),), daemon=True)
+                t.start()
+                _BW_EXTRA.append(t)
+                log_event(f"browser: started another browser ({len(_BW_EXTRA) + 1} of {BW_COUNT})")
+
+
+def _browsers_alive():
+    return any(t and t.is_alive() for t in [_BW_THREAD] + _BW_EXTRA)
 
 
 def __fetch_flaresolverr_unlocked(url, timeout):
@@ -1596,7 +1612,7 @@ def _browser_submit(url, timeout, selectors, should_stop, wait_secs):
         # the time limit counts from when the browser starts this page, not
         # while it waits behind other pages in the queue
         while not result["started"].wait(timeout=2):
-            if (should_stop and should_stop()) or not (_BW_THREAD and _BW_THREAD.is_alive()):
+            if (should_stop and should_stop()) or not _browsers_alive():
                 result["abandoned"] = True
                 raise RuntimeError("stopped" if should_stop and should_stop() else "browser stopped")
         log_event(f"browser: started after {time.time() - t0:.1f}s in the queue: {url}")
@@ -1626,7 +1642,7 @@ def _fetch_browser(url, timeout, should_stop=None):
 
 def _fetch_browser_rows(url, selectors, timeout, should_stop=None):
     """Submit url+click-selectors to the browser thread; return extracted rows."""
-    result = _browser_submit(url, timeout, selectors, should_stop, 300)
+    result = _browser_submit(url, timeout, selectors, should_stop, 600)   # pages with many lists to open take minutes
     if "err" in result:
         raise result["err"]
     if "rows" not in result:
