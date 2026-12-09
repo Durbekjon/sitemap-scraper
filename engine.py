@@ -21,7 +21,7 @@ from pathlib import Path
 from scrape_sitemaps import (
     ORDER, START, BeautifulSoup, PARSER, FLARESOLVERR_URL,
     columns_for, done_urls, extract_rows, fetch, load_sitemap,
-    _has_click_selectors, _extract_clicked,
+    _has_click_selectors, _extract_clicked, needs_crawl, crawl_rows,
     fetch_clicked_static,
 )
 
@@ -482,13 +482,25 @@ class Runner:
             and any(p in _click_ids_set for p in s.get("parentSelectors", ["_root"]))
         )
 
+        crawl = needs_crawl(selectors)
+
+        def page_html(u):
+            """A linked page's HTML, or None if it is gone or fails."""
+            try:
+                return fetch(u, RETRIES, TIMEOUT, stop.is_set)[0]
+            except Exception:
+                return None
+
         def work(url):
             if stop.is_set():
                 raise _Stopped()
             with gate:
                 if stop.is_set():
                     raise _Stopped()
-                if use_clicks:
+                if crawl:
+                    html, _reason = fetch(url, RETRIES, TIMEOUT, stop.is_set)
+                    found = crawl_rows(url, html, selectors, page_html, stop.is_set) if html is not None else [{}]
+                elif use_clicks:
                     found = fetch_clicked_static(url, selectors, TIMEOUT)
                     static_ok = found is not None
                     if not static_ok:

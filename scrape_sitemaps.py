@@ -130,6 +130,9 @@ SUPPORTED = {
     "SelectorLink", "SelectorImage", "SelectorTable", "SelectorElementClick",
     "SelectorElement",
 }
+# selectors that are steps or containers, not columns
+STRUCTURAL = {"SelectorElementClick", "SelectorElement", "SelectorElementScroll",
+              "SelectorPagination", "SelectorSitemapXmlLink"}
 PARENT = ("_parent_", "_parent")   # "the element itself" (Web Scraper accepts both)
 GONE = {404, 410}  # page does not exist: record an empty row, don't retry
 ORDER, START = "web-scraper-order", "web-scraper-start-url"
@@ -146,14 +149,11 @@ def load_sitemap(path):
     selectors = data.get("selectors") or []
     if not urls or not selectors:
         raise ValueError("no startUrl or no selectors")
-    parent_ids = {s["id"] for s in selectors
-                  if s.get("type") in ("SelectorElementClick", "SelectorElement")}
-    for s in selectors:
-        if s.get("type") not in SUPPORTED:
-            raise ValueError(f"selector {s.get('id')}: type {s.get('type')} is not supported")
-        for p in s.get("parentSelectors", ["_root"]):
-            if p not in ("_root",) + PARENT and p not in parent_ids:
-                raise ValueError(f"selector {s.get('id')}: nested selectors are not supported")
+    # any selector type and any nesting is accepted: types this app does not
+    # know are read as text, and selectors under links are read on the linked pages
+    for sel in selectors:
+        sel.setdefault("selector", "")
+        sel.setdefault("parentSelectors", ["_root"])
     # keep order, drop duplicate URLs
     urls = list(dict.fromkeys(u.strip() for u in urls if u and u.strip()))
     return data.get("_id") or path.stem, urls, selectors
@@ -166,13 +166,13 @@ def table_columns(sel):
 def columns_for(selectors):
     cols = []
     for s in selectors:
-        if s["type"] in ("SelectorElementClick", "SelectorElement"):
+        if s["type"] in STRUCTURAL:
             continue
         if s["type"] == "SelectorTable":
             cols.extend(table_columns(s))
             continue
         cols.append(s["id"])
-        if s["type"] == "SelectorLink":
+        if s["type"] in ("SelectorLink", "SelectorPopupLink"):
             cols.append(s["id"] + "-href")
         elif s["type"] == "SelectorImage":
             cols[-1] = s["id"] + "-src"
@@ -193,6 +193,15 @@ def value_of(el, sel):
         v = el.get(sel.get("extractAttribute", ""), "")
     elif t == "SelectorImage":
         v = el.get("src", "")
+    elif t == "SelectorElementStyle":
+        want = (sel.get("extractStyle") or "").strip().lower()
+        v = ""
+        for part in (el.get("style") or "").split(";"):
+            k, _, val = part.partition(":")
+            if k.strip().lower() == want:
+                v = val.strip()
+    elif t == "SelectorGroup" and sel.get("extractAttribute"):
+        v = el.get(sel["extractAttribute"], "")
     else:
         v = el.get_text()
     if isinstance(v, list):
@@ -380,6 +389,202 @@ def extract_rows(html, selectors):
             found = _table_rows(doc, sel) or [dict.fromkeys(table_columns(sel), "")]
             rows = [{**base, **r} for base in rows for r in found]
     return rows
+
+
+# ---------------------------------------------------------------- crawling --
+
+LINKS = {"SelectorLink", "SelectorPopupLink", "SelectorPagination", "SelectorSitemapXmlLink"}
+_BASIC = {"SelectorText", "SelectorHTML", "SelectorElementAttribute", "SelectorLink",
+          "SelectorImage", "SelectorTable", "SelectorElementClick", "SelectorElement"}
+MAX_PAGES = 5000   # pages followed from one start URL at most
+
+
+def _children(selectors):
+    kids = {}
+    for sel in selectors:
+        for p in sel.get("parentSelectors") or ["_root"]:
+            kids.setdefault(p, []).append(sel)
+    return kids
+
+
+def needs_crawl(selectors):
+    """True if the sitemap opens other pages (links with selectors under them,
+    pagination, sitemap.xml) or uses selector types the fast paths don't read."""
+    kids = _children(selectors)
+    for sel in selectors:
+        t = sel["type"]
+        if t not in _BASIC:
+            return True
+        if t == "SelectorLink" and kids.get(sel["id"]):
+            return True
+    return False
+
+
+def _xml_urls(xml, get_html, seen, depth=0):
+    """Page URLs in a sitemap.xml, following sitemap indexes."""
+    locs = [m.strip() for m in re.findall(r"<loc>\s*(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?\s*</loc>", xml or "", re.S)]
+    if "<sitemapindex" in (xml or "") and depth < 3:
+        out = []
+        for u in locs:
+            if u not in seen:
+                seen.add(u)
+                out += _xml_urls(get_html(u), get_html, seen, depth + 1)
+        return out
+    return locs
+
+
+def crawl_rows(start_url, html, selectors, get_html, should_stop=None):
+    """Rows for any sitemap, as Web Scraper makes them: elements give one row
+    each, and links, pagination and sitemap.xml selectors open their pages, whose
+    rows are read with the selectors under them. Click and scroll selectors are
+    read from the page as it is (their parent's place). get_html(url) returns a
+    page's HTML or None."""
+    from urllib.parse import urljoin
+    kids = _children(selectors)
+    visited = {start_url}
+    budget = {"left": MAX_PAGES}
+
+    def level(parent_id, seen=()):
+        out = []
+        for sel in kids.get(parent_id, []):
+            if sel["type"] == "SelectorElementClick" and sel["id"] not in seen:
+                out.extend(level(sel["id"], seen + (sel["id"],)))
+            else:
+                out.append(sel)
+        return out
+
+    def find(ctx, sel):
+        css = (sel.get("selector") or "").strip()
+        if css in PARENT:
+            found = [ctx]
+        elif not css:
+            found = []
+        else:
+            try:
+                found = ctx.select(css)
+            except Exception:
+                found = []
+        if sel["type"] == "SelectorGroup":
+            return found
+        return found if is_multiple(sel) or sel["type"] == "SelectorPagination" else found[:1]
+
+    def fetch_all(urls):
+        urls = [u for u in urls if u]
+        if not urls:
+            return []
+        with ThreadPoolExecutor(min(6, len(urls))) as pool:
+            return list(zip(urls, pool.map(get_html, urls)))
+
+    def new_urls(urls):
+        out = []
+        for u in urls:
+            if u in visited or budget["left"] <= 0:
+                continue
+            visited.add(u)
+            budget["left"] -= 1
+            out.append(u)
+        return out
+
+    def link_targets(ctx, sel, base):
+        if sel["type"] == "SelectorSitemapXmlLink":
+            xml_urls = sel.get("sitemapXmlUrls") or []
+            if isinstance(xml_urls, str):
+                xml_urls = [xml_urls]
+            if not xml_urls:
+                xml_urls = [urljoin(base, "/sitemap.xml")]
+            found = []
+            for _, xml in fetch_all(xml_urls):
+                found += _xml_urls(xml, get_html, set(xml_urls))
+            rx = sel.get("sitemapXmlUrlRegex")
+            if rx:
+                found = [u for u in found if re.search(rx, u)]
+            return [(None, u) for u in found]
+        out = []
+        for el in find(ctx, sel):
+            a = el if el.name == "a" or el.get("href") else (el.find("a", href=True) or el)
+            href = (a.get("href") or a.get("data-href") or "").strip()
+            if not href or href.startswith(("javascript:", "mailto:", "tel:", "#")):
+                continue
+            out.append((el, urljoin(base, href).split("#")[0]))
+        return out
+
+    def rows_in(ctx, parent_id, base):
+        if should_stop and should_stop():
+            raise RuntimeError("stopped")
+        # pagination last, so a page's own rows come before the next page's
+        sels = sorted(level(parent_id), key=lambda x: x["type"] == "SelectorPagination")
+        shared, lists, element_rows, followed, tables = {}, {}, [], [], []
+        pages = []   # rows of further pagination pages: rows of their own
+        has_elements = any(s["type"] in ("SelectorElement", "SelectorElementScroll") for s in sels)
+        for sel in sels:
+            t = sel["type"]
+            follows = t in LINKS and (kids.get(sel["id"]) or t in ("SelectorPagination", "SelectorSitemapXmlLink"))
+            if t in ("SelectorElement", "SelectorElementScroll"):
+                for el in find(ctx, sel):
+                    element_rows.extend(rows_in(el, sel["id"], base))
+            elif t == "SelectorTable":
+                tables.append(sel)
+            elif follows:
+                if t == "SelectorPagination" and parent_id != sel["id"]:
+                    # the first page itself, unless its selectors were already read here
+                    here = {x["id"] for x in sels}
+                    if any(k["id"] not in here for k in kids.get(sel["id"], []) if k is not sel):
+                        followed.extend(rows_in(ctx, sel["id"], base))
+                targets = link_targets(ctx, sel, base)
+                if t == "SelectorPagination":
+                    limit = int(sel.get("paginationLimit") or 0)
+                    if limit:
+                        targets = targets[:limit]
+                fresh = new_urls([u for _, u in targets])
+                label = {u: el for el, u in targets}
+                for u, page in fetch_all(fresh):
+                    if not page:
+                        continue
+                    got = rows_in(BeautifulSoup(page, PARSER), sel["id"], u)
+                    if t == "SelectorPagination":
+                        pages.extend(got)
+                        continue
+                    if t in ("SelectorLink", "SelectorPopupLink"):
+                        el = label.get(u)
+                        extra = {sel["id"]: value_of(el, sel) if el is not None else "", sel["id"] + "-href": u}
+                        got = [{**extra, **r} for r in got]
+                    followed.extend(got)
+            elif t in STRUCTURAL:
+                continue
+            else:
+                found = find(ctx, sel)
+                key = sel["id"] + ("-src" if t == "SelectorImage" else "")
+                vals = [value_of(e, sel) for e in found]
+                hrefs = ([urljoin(base, e.get("href", "")) if e.get("href") else "" for e in found]
+                         if t in ("SelectorLink", "SelectorPopupLink") else None)
+                if is_multiple(sel) and has_elements:
+                    lists[key] = vals
+                    if hrefs is not None:
+                        lists[sel["id"] + "-href"] = hrefs
+                else:
+                    shared[key] = "\n".join(vals)
+                    if hrefs is not None:
+                        shared[sel["id"] + "-href"] = "\n".join(hrefs)
+        n = max([len(element_rows)] + [len(v) for v in lists.values()])
+        rows = []
+        for i in range(n):
+            row = dict(shared)
+            for key, vals in lists.items():
+                row[key] = vals[i] if i < len(vals) else ""
+            if i < len(element_rows):
+                row.update(element_rows[i])
+            rows.append(row)
+        rows += [{**shared, **r} for r in followed]
+        if not rows and (shared or not pages):
+            rows = [shared]
+        if tables and FAST:
+            doc = lxml.html.document_fromstring(str(ctx) or "<html></html>")
+            for sel in tables:
+                found = _table_rows(doc, sel) or [dict.fromkeys(table_columns(sel), "")]
+                rows = [{**r0, **r} for r0 in rows for r in found]
+        return rows + pages
+
+    return rows_in(BeautifulSoup(html, PARSER), "_root", start_url)
 
 
 def extract(html, selectors):
@@ -1433,9 +1638,20 @@ def run_sitemap(path, args):
         and any(p in _click_ids_set for p in s.get("parentSelectors", ["_root"]))
     )
 
+    crawl = needs_crawl(selectors)
+
+    def page_html(u):
+        try:
+            return fetch(u, args.retries, args.timeout)[0]
+        except Exception:
+            return None
+
     def work(url):
         with GATE:  # shared by all sitemaps running in parallel
-            if use_clicks:
+            if crawl:
+                html, reason = fetch(url, args.retries, args.timeout)
+                found = crawl_rows(url, html, selectors, page_html) if html is not None else [{}]
+            elif use_clicks:
                 # Fast path: when FlareSolverr is configured, skip the browser by
                 # fetching HTML directly.  If [data-toggle-maker] Block 0 elements are
                 # present, open a FlareSolverr session so the page load solves the
