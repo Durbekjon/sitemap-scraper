@@ -892,6 +892,10 @@ def _browser_thread_fn(ready):
             if item is None:
                 break
             url, timeout, selectors, result = item
+            if result.get("abandoned"):   # its caller stopped waiting
+                result["done"].set()
+                continue
+            result["started"].set()
             try:
                 if selectors is not None:
                     result["rows"] = _click_and_extract(browser, url, selectors, timeout)
@@ -1006,6 +1010,7 @@ def __fetch_flaresolverr_expanded_unlocked(url, timeout, tries=3, selectors=None
         except _SessionRefused:
             if i == tries - 1:
                 raise RuntimeError("FlareSolverr: the site refused the AJAX requests")
+            time.sleep(5 * (i + 1))   # back off: refusals come in bursts
 
 
 def _expand_once(url, timeout, selectors=None):
@@ -1256,12 +1261,19 @@ def _browser_submit(url, timeout, selectors, should_stop, wait_secs):
     _start_browser_thread()
     if _BW_QUEUE is None:
         raise RuntimeError("Browser could not start" + (f": {_BW_START_ERROR}" if _BW_START_ERROR else ""))
-    result = {"done": threading.Event()}
+    result = {"done": threading.Event(), "started": threading.Event()}
     with _BW_SEM:
         if should_stop and should_stop():
             raise RuntimeError("stopped")
         _BW_QUEUE.put((url, timeout, selectors, result))
-        result["done"].wait(timeout=wait_secs)
+        # the time limit counts from when the browser starts this page, not
+        # while it waits behind other pages in the queue
+        while not result["started"].wait(timeout=2):
+            if (should_stop and should_stop()) or not (_BW_THREAD and _BW_THREAD.is_alive()):
+                result["abandoned"] = True
+                raise RuntimeError("stopped" if should_stop and should_stop() else "browser stopped")
+        if not result["done"].wait(timeout=wait_secs):
+            result["abandoned"] = True
     return result
 
 
